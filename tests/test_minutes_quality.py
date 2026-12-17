@@ -211,7 +211,8 @@ def test_communication_template():
                '## 二、讨论要点' not in minutes and 'SPEAKER_00' not in minutes)
         record('没有决议时不出现决议章节', '决议事项' not in minutes and '、沟通结论' not in minutes)
         record('合规评分移出沟通纪要正文', '合规得分' not in minutes)
-        record('有后续事项章节', '## 二、后续事项' in minutes)
+        record('没有后续事项时不保留空章节',
+               '## 二、后续事项' not in minutes and '未形成明确的后续事项' not in minutes)
     finally:
         shutil.rmtree(root, ignore_errors=True)
 
@@ -249,13 +250,53 @@ def test_internal_training_stays_meeting():
         minutes = open(stored['minutes'], encoding='utf-8-sig').read()
         record('“各位同事/今天我们来讨论”仍用会议纪要模板',
                '# 测试会议 · 会议纪要' in minutes and '# 客户沟通纪要' not in minutes)
-        record('正式会议使用“摘要/会议决定/会议要求”正文',
-               '## 一、会议摘要' in minutes and '## 二、会议决定' in minutes
-               and '## 三、会议要求' in minutes)
+        record('正式会议没有决议/要求时不保留空章节',
+               '## 一、会议摘要' in minutes
+               and '## 二、会议决定' not in minutes
+               and '## 三、会议要求' not in minutes
+               and '未形成明确决定' not in minutes
+               and '未提出明确要求' not in minutes)
         record('讨论要点与合规检查结果放在附录',
                '## 附：讨论要点' in minutes and '## 附：合规检查结果' in minutes)
     finally:
         shutil.rmtree(root, ignore_errors=True)
+
+
+def test_training_chatter_is_not_action():
+    print('\n[3d] 培训客套/条件规则不进入待办')
+    from modules.text_analyzer import extract_meeting_insights
+
+    chatter = [
+        {'speaker': 'SPEAKER_00', 'start_time': 0.0, 'end_time': 5.0,
+         'text': '是的,我们非常重视这次培训,希望能够更好地理解合规要求。'},
+        {'speaker': 'SPEAKER_00', 'start_time': 5.0, 'end_time': 10.0,
+         'text': '如果客户坚持购买,我们需要进行特别风险提示,并要求客户签署书面确认。'},
+        {'speaker': 'SPEAKER_00', 'start_time': 10.0, 'end_time': 15.0,
+         'text': '感谢主持人的讲解,我们会认真落实这些要求。'},
+        {'speaker': 'SPEAKER_00', 'start_time': 15.0, 'end_time': 20.0,
+         'text': '各位同事大家好,今天我们来讨论新推出的理财产品销售方案。'},
+        {'speaker': 'SPEAKER_00', 'start_time': 20.0, 'end_time': 25.0,
+         'text': '我们明确禁止承诺保本保收益,也禁止夸大产品收益。'},
+        {'speaker': 'SPEAKER_00', 'start_time': 25.0, 'end_time': 30.0,
+         'text': '我们要求大家如实告知客户投资风险。'},
+    ]
+    insights = extract_meeting_insights(chatter)
+    actions = insights['actions']
+    record('培训客套、条件规则不被当成待办', not actions, str(actions[:2]))
+    record('培训中的“我们要求/明确禁止”不被当成会议决定',
+           not insights['decisions'], str(insights['decisions'][:2]))
+
+    from modules.text_analyzer import _condense
+    record('应答词截断后不留下“的，/了，”碎片',
+           _condense('是的,我们非常重视这次培训。', normalize_person=False, max_chars=120).startswith('我们')
+           and _condense('明白了,不能隐瞒风险。', normalize_person=False, max_chars=120).startswith('不能'),
+           _condense('是的,我们非常重视这次培训。', normalize_person=False, max_chars=120))
+
+    commitment = [{'speaker': 'SPEAKER_00', 'start_time': 0.0, 'end_time': 5.0,
+                   'text': '人力的问题我来协调。'}]
+    valid = extract_meeting_insights(commitment)['actions']
+    record('明确的第一人称承诺仍然保留',
+           any('协调' in (a.get('task') or '') for a in valid), str(valid))
 
 
 def test_legacy_strings_still_work():
@@ -280,6 +321,7 @@ def main():
     test_structured_minutes_document()
     test_communication_template()
     test_internal_training_stays_meeting()
+    test_training_chatter_is_not_action()
     test_legacy_strings_still_work()
     passed = sum(1 for _, ok, _ in RESULTS if ok)
     total = len(RESULTS)

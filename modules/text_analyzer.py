@@ -429,6 +429,10 @@ def _condense(sentence, normalize_person=True, max_chars=BULLET_MAX_CHARS):
         text = stripped
     if not text:
         return ''
+    # 「是的，…」「明白了，…」被应答词规则截掉后，避免留下「的，/了，」碎片。
+    text = re.sub(r'^[的了吗呢][，,、\s]+', '', text).strip()
+    if not text:
+        return ''
 
     clauses = []
     for clause in re.split(r'[，,。；;！!？?]', text):
@@ -826,9 +830,40 @@ _FIRST_PERSON_RE = re.compile(
     r'|(?:我们|咱们|我)(?:这边|这边儿|这里|来|会|可以|能|要|负责|准备|打算|计划|需要|先|就|也|再)'
 )
 
+# 第一人称要成为“待办”，得有明确的承诺/分工，而不是一句“我们需要/我们应该/我们重视”。
+_COMMITMENT_RE = re.compile(
+    r'(?:我来|我负责|我会|我将|我这边|我这边儿|我这里|我打算|我计划|我去|我准备|我安排|'
+    r'咱们来|咱们会|咱们负责|咱们准备|我们决定|我们安排|我们计划|我们打算|我们负责|'
+    r'我们来|我们会|我们将|我们准备)'
+)
+# 客套、表态、泛泛的落实要求，不应当成待办。
+_NON_TASK_STATEMENT_RE = re.compile(
+    r'(?:感谢|谢谢|欢迎|辛苦(?:了|大家)?|非常荣幸|很高兴|'
+    r'(?:非常|高度|十分|很)(?:重视|关注|认可|肯定)|'
+    r'(?:希望|期盼|期待)[^。！？]{0,20}(?:能够|可以|更好地)?(?:理解|完成|支持|配合|取得)?|'
+    r'(?:认真落实|严格落实|严格执行|严格遵守|坚决落实|坚决执行|认真执行|贯彻落实)'
+    r'(?:这些|本次|本次培训|公司的|各项|相关|培训)?(?:要求|规定|部署|精神|指示)?|'
+    r'更好地理解)'
+)
+# 句首的应答/语气词，例如「是的，我们…」「好的，…」。
+_LEADING_RESPONSE_RE = re.compile(
+    r'^(?:是的|对的?|好的?|好吧|行吧|可以|明白了?|知道|了解|没问题|嗯+|啊+|哦+)[，,。；;：:\s]+'
+)
+# 会议开场/议程引导，不是待办动作（即使句尾带了“今天”也不应成为 deadline）。
+_MEETING_OPENING_RE = re.compile(
+    r'^(?:各位(?:同事|同学|朋友)?(?:大家)?好|各位好|大家(?:好|今天)|'
+    r'(?:今天|本次|这次)[^。！？]{0,8}(?:我们)?(?:来)?(?:讨论|召开|举行|进行|开始|培训)|'
+    r'(?:欢迎|感谢)(?:大家|各位)?(?:参加|来到|出席)|'
+    r'(?:会议|培训)(?:现在|正式)?开始)'
+)
+
+
+def _strip_leading_response(text):
+    return _LEADING_RESPONSE_RE.sub('', (text or '').strip()).strip()
+
 _DECISION_CUE = re.compile(
     r'(?:会议|双方|大家|全体|与会人员|一致|我们|咱们)\s*'
-    r'(?:决定|同意|赞成|通过|批准|采纳|议定|明确|要求|决议)'
+    r'(?:决定|同意|赞成|通过|批准|采纳|议定|决议)'
     r'|(?:表决|审议)\s*通过|达成一致|形成决议|一致同意'
     r'|(?:定一下|定下来|定了下来|这么定|就这么定|这么定了|就这么定了|这么办|就这么办|这样定|就这样定|按这个方案|按这个来|按这个办)'
     r'|(?:决定|决议)(?:如下|为|是)[：:]'
@@ -1012,6 +1047,9 @@ def _clean_action_text(text, owner=''):
     cleaned = _condense(text, normalize_person=False, max_chars=120)
     if not cleaned:
         cleaned = (text or '').strip()
+    # 先去掉「是的，/好的，/嗯…」这类应答；否则会留下「的，我们…」这种碎片。
+    cleaned = _strip_leading_response(cleaned)
+    cleaned = re.sub(r'^[的了吗呢][，,。；;：:\s]*', '', cleaned).strip()
     if owner and cleaned:
         for pattern in (
             rf'^(?:请|由|让|叫|安排|交给)\s*{re.escape(owner)}\s*(?:必须|需要|应当|应该|要)?\s*',
@@ -1110,8 +1148,10 @@ def _extract_actions_from_sentences(sentences):
     """从带说话人/时间的句子中提取待办（负责人来自说话人或显式人名）。"""
     actions = []
     for index, sentence in enumerate(sentences):
-        text = sentence.get('text') or ''
+        text = _strip_leading_response(sentence.get('text') or '')
         if not text or _looks_interrogative(text):
+            continue
+        if _MEETING_OPENING_RE.search(text):
             continue
         if re.search(r'我(?:先)?(?:补充|提|说|讲|介绍)(?:一点|一下|一句|几句)', text):
             continue
@@ -1141,6 +1181,12 @@ def _extract_actions_from_sentences(sentences):
         if not task or len(task) < 4:
             continue
         deadline = _extract_deadline_text(task)
+        # 第一人称来源但没有明确时间：必须有承诺/分工措辞，且不能只是客套表态。
+        if owner_source == 'speaker' and not deadline:
+            if not _COMMITMENT_RE.search(text):
+                continue
+            if _NON_TASK_STATEMENT_RE.search(text):
+                continue
         action = {
             'task': task,
             'owner': owner,

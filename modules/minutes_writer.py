@@ -589,16 +589,14 @@ def build_minutes_document(meeting, transcriptions, compliance=None, body=None):
             lines.append('')
             section_no += 1
 
-        lines.append(f'## {_CN_NUMBERS[section_no - 1]}、后续事项')
         table = _action_table(actions) if actions else None
-        if table:
+        if table and len(table) > 1:
+            lines.append(f'## {_CN_NUMBERS[section_no - 1]}、后续事项')
             for index, row in enumerate(table):
                 lines.append('| ' + ' | '.join(row) + ' |')
                 if index == 0:
                     lines.append('| --- | --- | --- |')
-        else:
-            lines.append('本次沟通未形成明确的后续事项。')
-        lines.append('')
+            lines.append('')
 
         lines.append('---')
         lines.append('')
@@ -635,28 +633,26 @@ def build_minutes_document(meeting, transcriptions, compliance=None, body=None):
     lines.append(summary_text)
     lines.append('')
 
-    # ---- 二、会议决定 ----
-    lines.append('## 二、会议决定')
+    # ---- 正文只放有内容的章节：没有决议/要求就不保留空章节 ----
+    section_no = 2
     if decisions:
+        lines.append(f'## {_CN_NUMBERS[section_no - 1]}、会议决定')
         for index, item in enumerate(decisions, 1):
             text = _decision_sentence(item)
             if text:
                 lines.append(f'{index}. {text}。')
-    else:
-        lines.append('本次会议未形成明确决定。')
-    lines.append('')
+        lines.append('')
+        section_no += 1
 
-    # ---- 三、会议要求（表格）----
-    lines.append('## 三、会议要求')
     table = _action_table(actions) if actions else None
-    if table:
+    if table and len(table) > 1:
+        lines.append(f'## {_CN_NUMBERS[section_no - 1]}、会议要求')
         for index, row in enumerate(table):
             lines.append('| ' + ' | '.join(row) + ' |')
             if index == 0:
                 lines.append('| --- | --- | --- |')
-    else:
-        lines.append('本次会议未提出明确要求。')
-    lines.append('')
+        lines.append('')
+        section_no += 1
 
     # ---- 落款 ----
     lines.append('---')
