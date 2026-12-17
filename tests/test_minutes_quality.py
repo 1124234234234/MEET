@@ -169,6 +169,90 @@ def test_structured_minutes_document():
         shutil.rmtree(root, ignore_errors=True)
 
 
+def test_communication_template():
+    print('\n[3b] 短通话/客户沟通使用“客户沟通纪要”模板')
+    from modules import minutes_writer
+
+    class CallMeeting:
+        id = 902
+        title = '未命名会议'
+        date = None
+        created_at = None
+        duration = 36
+        summary = '小王受王总推荐与李总联系，就家庭保险事宜沟通，并提出提供免费家庭保单体检服务。'
+        keywords = json.dumps(['李总', '王总'], ensure_ascii=False)
+        topics = json.dumps(['客户沟通', '产品介绍'], ensure_ascii=False)
+        sentiment = '{}'
+        action_items = '[]'
+        decisions = '[]'
+        total_score = 52.5
+        score_level = '不合格'
+        location = None
+        host = None
+        recorder = None
+        audio_path = None
+        documents_dir = None
+
+    segments = [{'speaker': 'SPEAKER_00', 'text': '你好李总，我是中国人寿的小王。',
+                 'start_time': 1.0, 'end_time': 4.0}]
+    root = tempfile.mkdtemp(prefix='minutes_communication_')
+    try:
+        stored = minutes_writer.write_documents(
+            CallMeeting(), segments,
+            compliance={'total_score': 52.5, 'score_level': '不合格'},
+            root=root)
+        minutes = open(stored['minutes'], encoding='utf-8-sig').read()
+        record('短通话标题改为“客户沟通纪要”', '# 客户沟通纪要' in minutes)
+        record('正文以摘要作为沟通内容', '## 一、沟通内容' in minutes
+               and '小王受王总推荐与李总联系' in minutes)
+        record('不把逐句转写/讨论要点放进正文',
+               '## 二、讨论要点' not in minutes and 'SPEAKER_00' not in minutes)
+        record('没有决议时不出现决议章节', '决议事项' not in minutes and '、沟通结论' not in minutes)
+        record('合规评分移出沟通纪要正文', '合规得分' not in minutes)
+        record('有后续事项章节', '## 二、后续事项' in minutes)
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_internal_training_stays_meeting():
+    print('\n[3c] 内部销售培训不误判为客户沟通')
+    from modules import minutes_writer
+
+    class TrainingMeeting:
+        id = 903
+        title = '测试会议'
+        date = None
+        created_at = None
+        duration = 83
+        summary = '本次会议围绕理财产品销售方案展开讨论。'
+        keywords = json.dumps([], ensure_ascii=False)
+        topics = json.dumps(['市场营销', '客户服务', '产品设计'], ensure_ascii=False)
+        sentiment = '{}'
+        action_items = '[]'
+        decisions = '[]'
+        total_score = None
+        score_level = ''
+        location = None
+        host = None
+        recorder = None
+        audio_path = None
+        documents_dir = None
+
+    segments = [{'speaker': 'SPEAKER_00', 'text': '各位同事大家好，今天我们来讨论一下新推出的理财产品销售方案。'
+                 '请客户经理小王来介绍一下产品情况。好的，谢谢大家。',
+                 'start_time': 0.0, 'end_time': 20.0}]
+    root = tempfile.mkdtemp(prefix='minutes_training_')
+    try:
+        stored = minutes_writer.write_documents(TrainingMeeting(), segments, root=root)
+        minutes = open(stored['minutes'], encoding='utf-8-sig').read()
+        record('“各位同事/今天我们来讨论”仍用会议纪要模板',
+               '# 测试会议 · 会议纪要' in minutes and '# 客户沟通纪要' not in minutes)
+        record('正式会议仍保留讨论要点/决议/合规章节',
+               '## 二、讨论要点' in minutes and '## 五、合规与风险提示' in minutes)
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def test_legacy_strings_still_work():
     print('\n[4] 旧字符串条目兼容')
     from modules.text_analyzer import distill_minutes
@@ -189,6 +273,8 @@ def main():
     test_unified_insights()
     test_numeric_consistency()
     test_structured_minutes_document()
+    test_communication_template()
+    test_internal_training_stays_meeting()
     test_legacy_strings_still_work()
     passed = sum(1 for _, ok, _ in RESULTS if ok)
     total = len(RESULTS)

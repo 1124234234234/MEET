@@ -409,15 +409,61 @@ def _looks_like_action(text):
     return any(marker in body for marker in _TASK_MARKERS)
 
 
+_CUSTOMER_TOPICS = {'客户沟通', '产品介绍', '理赔服务', '销售推广', '客户服务'}
+_GENERIC_TITLES = {'', '未命名会议', '实时会议', '实时转写会议'}
+
+
+def _meeting_kind(speakers, duration, topics, text='', decisions=None, actions=None):
+    """区分正式会议与客户通话，用于选择纪要版式。
+
+    规则刻意保守：
+      - 有明确决议/待办的按正式会议处理；
+      - 内容以“你好/我是/给您/联系您/保单/理赔…”等客户沟通用语为主，
+        而不是“各位同事/今天我们来讨论/会议/议程…”；
+      - 参与人不超过 2 人。
+    这样能把短销售通话识别成“客户沟通纪要”，也不会把内部销售例会、
+    培训或测试录音误判成客户通话。
+    """
+    if decisions or actions:
+        return 'meeting'
+    speaker_count = len(speakers or {})
+    if speaker_count == 0:
+        return 'meeting'
+    text = text or ''
+    meeting_markers = sum(text.count(key) for key in (
+        '会议', '召开', '各位同事', '今天我们来讨论', '今天讨论', '谢谢大家',
+        '议程', '评审', '项目', '汇报', '部门', '议题', '介绍产品情况'))
+    sales_markers = sum(text.count(key) for key in (
+        '您好', '你好', '我是', '给您', '联系您', '免费', '上门', '客户经理',
+        '保单', '理赔', '推荐', '您'))
+    customer = bool(set(topics or []) & _CUSTOMER_TOPICS)
+    if speaker_count <= 2 and sales_markers >= 3 and sales_markers > meeting_markers:
+        return 'communication'
+    if (speaker_count <= 1 and duration <= 180 and sales_markers >= 2
+            and sales_markers > meeting_markers):
+        return 'communication'
+    if (customer and speaker_count <= 2 and sales_markers >= 2
+            and sales_markers > meeting_markers):
+        return 'communication'
+    return 'meeting'
+
+
 def build_minutes_document(meeting, transcriptions, compliance=None, body=None):
     """
-    会议纪要：标题 + 会议信息 + 摘要 + 讨论要点 + 决议 + 待办 + 合规 + 落款。
+    生成会议纪要或客户沟通纪要（按会议形态自动选择版式）。
 
-    版式参考飞书妙记：先给一段摘要，再把「讨论要点」做成短条目，
-    决议与待办单独成节，待办用表格（事项 / 负责人 / 时间）。
-    会议组织情况（名称/时间/地点/主持人/出席人员/记录人）保留公文要素。
+    正式会议（会议纪要）：
+      标题 + 会议信息 + 摘要 + 讨论要点 + 决议 + 待办 + 合规 + 落款。
+      版式参考飞书妙记：先给一段摘要，再把「讨论要点」做成短条目，
+      决议与待办单独成节，待办用表格（事项 / 负责人 / 时间）。
 
-    body 是已经归纳好的要点列表（由 text_analyzer.distill_minutes 生成并缓存）。
+    短通话/客户沟通（客户沟通纪要）：
+      单人且时长较短，或主题为客户沟通/销售/理赔且参与人少时，用摘要作为
+      “一、沟通内容”，不再把逐句转写当正文；正文不列 SPEAKER 编号、不包含
+      合规评分正文；没有后续事项就注明未形成。
+
+    body 是已经归纳好的要点列表（由 text_analyzer.distill_minutes 生成并缓存），
+    仅正式会议模板使用。
     """
     title = getattr(meeting, 'title', '') or '未命名会议'
     created = getattr(meeting, 'date', None) or getattr(meeting, 'created_at', None)
@@ -450,7 +496,66 @@ def build_minutes_document(meeting, transcriptions, compliance=None, body=None):
                      f'{info["chars"] / total_chars * 100:.0f}%）'
                      for name, info in sorted(speakers.items())]
 
-    lines = [f'# {title} · 会议纪要', '']
+    transcript_text = ''.join(seg.get('text') or '' for seg in (transcriptions or []))
+    kind = _meeting_kind(speakers, duration, topics, transcript_text, decisions, actions)
+    generic_title = title.strip() in _GENERIC_TITLES
+
+    if kind == 'communication':
+        # 短通话 / 客户沟通：用“摘要”作为正文，不把逐句转写当作纪要。
+        lines = ['# 客户沟通纪要' if generic_title else f'# {title} · 客户沟通纪要', '']
+        lines.append('| 项目 | 内容 |')
+        lines.append('| --- | --- |')
+        lines.append(f'| 沟通时间 | {created_text}（{format_duration(duration)}） |')
+        location = getattr(meeting, 'location', None)
+        if location:
+            lines.append(f'| 沟通地点 | {location} |')
+        host = getattr(meeting, 'host', None)
+        if host:
+            lines.append(f'| 主 持 人 | {host} |')
+        lines.append(f'| 参会人员 | {len(speakers)} 人 |' if speakers else '| 参会人员 | — |')
+        lines.append(f'| 记 录 人 | {getattr(meeting, "recorder", None) or _RECORDER_FALLBACK} |')
+        lines.append('')
+
+        summary_text = (getattr(meeting, 'summary', '') or '').strip()
+        if not summary_text:
+            summary_text = ('未识别到有效语音内容，无法生成沟通内容。'
+                            if not transcriptions else '（摘要暂未生成，可查看会议记录全文）')
+        lines.append('## 一、沟通内容')
+        lines.append(summary_text)
+        lines.append('')
+
+        section_no = 2
+        if decisions:
+            lines.append(f'## {_CN_NUMBERS[section_no - 1]}、沟通结论')
+            for index, item in enumerate(decisions, 1):
+                text = _item_text(item).rstrip('。；;')
+                if text:
+                    lines.append(f'{index}. {text}。')
+            lines.append('')
+            section_no += 1
+
+        lines.append(f'## {_CN_NUMBERS[section_no - 1]}、后续事项')
+        table = _action_table(actions) if actions else None
+        if table:
+            for index, row in enumerate(table):
+                lines.append('| ' + ' | '.join(row) + ' |')
+                if index == 0:
+                    lines.append('| --- | --- | --- |')
+        else:
+            lines.append('本次沟通未形成明确的后续事项。')
+        lines.append('')
+
+        lines.append('---')
+        lines.append('')
+        lines.append(f'记录整理：{_RECORDER_FALLBACK}')
+        lines.append(f'成文日期：{stamp_date}')
+        lines.append('')
+        lines.append('> 本沟通纪要由会议室智能合规分析系统依据录音自动整理生成，'
+                     '沟通结论与人员姓名请以实际沟通结果为准；逐字记录见同目录《会议记录全文》，'
+                     '合规检查结果见同目录《会议记录概要》及系统合规报告。')
+        return '\n'.join(lines) + '\n'
+
+    lines = ['# 会议纪要' if generic_title else f'# {title} · 会议纪要', '']
 
     # ---- 会议信息（表格，紧凑好读）----
     lines.append('| 项目 | 内容 |')
