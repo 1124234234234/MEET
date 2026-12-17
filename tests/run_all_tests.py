@@ -204,7 +204,8 @@ def main():
     else:
         env['ENABLE_TEXT_MODELS'] = 'true'
 
-    plans = [('test_voice_pipeline.py', 2400), ('test_realtime_accuracy.py', 1800),
+    plans = [('test_minutes_quality.py', 300),
+             ('test_voice_pipeline.py', 2400), ('test_realtime_accuracy.py', 1800),
              ('test_speaker_recognition.py', 1800), ('test_meeting_documents.py', 900),
              ('test_realtime_http.py', 1800), ('test_realtime.py', 1800)]
     if not quick:

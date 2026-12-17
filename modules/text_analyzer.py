@@ -145,7 +145,7 @@ def get_qwen_model():
         return _load_qwen()
 
 
-def _qwen_summarize(text, max_length=300):
+def _qwen_summarize(text, max_length=300, facts=None):
     """使用Qwen2.5指令模型生成高质量会议摘要"""
     model, tokenizer = get_qwen_model()
     if model is None:
@@ -153,8 +153,18 @@ def _qwen_summarize(text, max_length=300):
 
     try:
         import torch
-        system_prompt = "你是一个专业的会议摘要助手。请根据给定的会议内容，生成一段简洁、准确、使用第三人称的结构化摘要。要求：1. 使用第三人称叙述，避免'我''我们'等第一人称；2. 客观概括会议核心内容；3. 语言正式、条理清晰；4. 只输出摘要内容，不要额外解释。"
-        user_prompt = f"会议内容：\n{text}\n\n请生成会议摘要："
+        system_prompt = (
+            "你是一个专业的会议摘要助手。请根据给定的会议内容，生成一段简洁、准确、"
+            "使用第三人称的结构化摘要。要求：1. 使用第三人称叙述，避免'我''我们'等第一人称；"
+            "2. 客观概括会议核心内容；3. 语言正式、条理清晰；4. 只输出摘要内容，不要额外解释；"
+            "5. 摘要里的数字、单位、人名必须与给定内容一致，不得改写单位或加原文没有的事实。"
+        )
+        parts = []
+        if facts:
+            parts.append(f"结构化依据（必须与之一致，不要逐条照抄）：\n{facts}")
+        parts.append(f"会议内容：\n{text}")
+        parts.append("请生成会议摘要：")
+        user_prompt = "\n\n".join(parts)
 
         messages = [
             {"role": "system", "content": system_prompt},
@@ -392,15 +402,23 @@ _ACK_PREFIX = re.compile(
 BULLET_MAX_CHARS = 60
 
 
-def _condense(sentence):
+def _condense(sentence, normalize_person=True, max_chars=BULLET_MAX_CHARS):
     """
     把一句口语压成纪要里能用的要点：删应声/称呼/客套，取核心分句，限长。
 
     例：「好的，张总，目前智能客服V2.0的核心模块开发进度大概在百分之六十五左右，
     意图识别模块已经完成训练和测试，准确率达到了百分之九十二点三。」
     →「智能客服V2.0核心模块开发进度约百分之六十五，意图识别已完成训练测试，准确率92.3%」
+
+    normalize_person=False 用于待办/决议的结构化抽取：那里要保留"我/我们"原话，
+    负责人由说话人字段给出，不能把内部会议的人称改成"我方/对方"。
     """
     text = _clean_spoken(sentence)
+    if not text:
+        return ''
+    # 枚举序号（「第二，…」「一是…」）不进入要点/待办正文
+    text = re.sub(r'^(?:第[一二三四五六七八九十]+|[一二三四五六七八九十]是)\s*[、，,：:.\s]*',
+                  '', text).strip()
     if not text:
         return ''
     # 去掉句首应声与称呼，只保留一次（避免「好的，张总，嗯，对，」这种叠加）
@@ -417,23 +435,25 @@ def _condense(sentence):
         clause = clause.strip()
         if not clause or _SMALLTALK.match(clause) or _SMALLTALK_CLAUSE.search(clause):
             continue
-        clauses.append(_spoken_to_written(_normalize_person(clause)))
+        clauses.append(_spoken_to_written(
+            _normalize_person(clause) if normalize_person else clause))
     if not clauses:
         return ''
 
     # 「今天我方开第四季度项目推进会」→「本次会议召开第四季度项目推进会」
-    clauses[0] = re.sub(r'^(今天|这次|本次)?我方(开|召开|组织)(?=[^，。]{2,})',
-                        '本次会议召开', clauses[0])
+    if normalize_person:
+        clauses[0] = re.sub(r'^(今天|这次|本次)?我方(开|召开|组织)(?=[^，。]{2,})',
+                            '本次会议召开', clauses[0])
 
     # 按分句累加，超过长度上限就停（在分句边界截断，不切半句）
     merged = ''
     for clause in clauses:
         candidate = f'{merged}，{clause}' if merged else clause
-        if len(candidate) > BULLET_MAX_CHARS and merged:
+        if len(candidate) > max_chars and merged:
             break
         merged = candidate
-    if len(merged) > BULLET_MAX_CHARS:
-        merged = merged[:BULLET_MAX_CHARS].rstrip('，,、') + '等'
+    if len(merged) > max_chars:
+        merged = merged[:max_chars].rstrip('，,、') + '等'
     return merged
 
 
@@ -569,8 +589,12 @@ def _rewrite_candidates_with_model(pairs):
                 continue
             candidate = rewritten[index]
             fidelity = _rewrite_fidelity(candidate, source)
+            numeric = audit_numeric_consistency(candidate, source)
             if fidelity < REWRITE_MIN_FIDELITY:
                 print(f'[纪要] 第 {index + 1} 条改写保真度 {fidelity:.2f} 偏低，保留原归纳')
+                results.append(None)
+            elif not numeric['ok']:
+                print(f'[纪要] 第 {index + 1} 条改写数字不一致 {numeric["missing"]}，保留原归纳')
                 results.append(None)
             else:
                 results.append(candidate)
@@ -583,7 +607,8 @@ def _rewrite_candidates_with_model(pairs):
 
 
 def distill_minutes(text, language='zh', decisions=None, actions=None,
-                    keywords=None, max_length=400, use_model=None):
+                    keywords=None, max_length=400, use_model=None,
+                    segments=None, insights=None, include_provenance=True):
     """
     把会议发言归纳成《会议纪要》正文（公文体分条）。
 
@@ -594,28 +619,65 @@ def distill_minutes(text, language='zh', decisions=None, actions=None,
     实现分两层，保证「有模型更好、没模型也能用」：
       1. 规则层：按关键句挑出该进纪要的句子，并压掉寒暄客套与口头禅；
       2. 模型层：把规则挑出的句子逐条改写成「要点短语」（条数不变，模型只负责措辞），
-         每条都要过「与原文内容词重合度」的保真校验，改跑的条目退回规则文本。
+         每条都要过「与原文内容词重合度 + 数字一致性」校验，改跑的条目退回规则文本。
+
+    传入 segments 或 insights 时使用统一结构化链路：
+      - 句子保留 speaker / start_time；
+      - decisions/actions 由同一份分段文本抽取（见 extract_meeting_insights）；
+      - 讨论要点末尾附「（SPEAKER_xx，mm:ss）」来源，便于回查。
+      不传 segments 时保留旧的纯文本路径，兼容历史调用与测试。
+
     use_model=False 时只走规则层（批量补生成历史文档时用，几毫秒一场）。
 
     Returns:
         要点列表（如 ['中国人寿小王经王总推荐与客户对接', ...]）；无法归纳时返回 None。
     """
     text = (text or '').strip()
+    if not text and segments:
+        text = ''.join(str(seg.get('text') or '') for seg in segments)
     if len(text) < 20:
         return None
 
     if use_model is None:
         use_model = text_models_enabled()
 
-    sentences = _smart_segment(text)
-    pairs = _minutes_candidates(text, sentences)
-    if not pairs:
+    if insights is None and segments:
+        insights = extract_meeting_insights(segments, language=language, keywords=keywords)
+
+    items = []
+    if insights:
+        for point in (insights.get('points') or []):
+            body = (point.get('text') or '').strip()
+            if not body:
+                continue
+            items.append({
+                'leadin': '会议听取了',
+                'source_body': body,
+                'speaker': point.get('speaker'),
+                'time': point.get('time'),
+            })
+    else:
+        sentences = _smart_segment(text)
+        for leadin, body in _minutes_candidates(text, sentences):
+            items.append({'leadin': leadin, 'source_body': body,
+                          'speaker': None, 'time': None})
+    if not items:
         return None
 
+    pairs = [(item['leadin'], item['source_body']) for item in items]
     bodies = _rewrite_candidates_with_model(pairs) if use_model else None
 
+    # 传入的 decisions/actions 与讨论要点做去重（以前这两个参数完全没被使用）。
+    # 只有在删完仍保留足够要点时才删，避免把纪要删空。
+    fact_texts = [item_text(d) for d in (decisions or [])]
+    fact_texts += [item_text(a) for a in (actions or [])]
+    if not fact_texts:
+        fact_texts = [item_text(d) for d in (insights or {}).get('decisions', [])]
+        fact_texts += [item_text(a) for a in (insights or {}).get('actions', [])]
+    fact_texts = [f for f in fact_texts if f]
+
     bullets = []
-    for index, (_leadin, source_body) in enumerate(pairs):
+    for index, item in enumerate(items):
         body = None
         if bodies and index < len(bodies) and bodies[index]:
             body = bodies[index]
@@ -624,19 +686,674 @@ def distill_minutes(text, language='zh', decisions=None, actions=None,
                     body = body[len(lead):].lstrip('，,：: ')
                     break
         if not body:
-            body = source_body
+            body = item['source_body']
         body = body.strip().strip('。；; ')
         if not body:
             continue
         if len(body) > MINUTES_ITEM_MAX_CHARS:
             body = body[:MINUTES_ITEM_MAX_CHARS - 1] + '…'
+        if include_provenance and (item.get('speaker') or item.get('time') is not None):
+            label = item.get('speaker') or ''
+            moment = _format_mmss(item.get('time'))
+            suffix = '，'.join(part for part in (label, moment) if part)
+            if suffix:
+                body = f'{body}（{suffix}）'
         bullets.append(body)
+
+    if fact_texts and len(bullets) > 2:
+        filtered = [b for b in bullets
+                    if not any(_sentence_similarity(b, fact) > 0.9 for fact in fact_texts)]
+        if len(filtered) >= max(1, min(2, len(bullets))):
+            bullets = filtered
 
     if not bullets:
         return None
     used_model = sum(1 for item in (bodies or []) if item)
     print(f'[纪要] 归纳出 {len(bullets)} 条要点（其中模型改写 {used_model} 条）')
     return bullets
+
+
+# ------------------------------------------------------------------ 统一纪要结构化
+# 说话人 / 时间戳 / 证据在这里统一进入纪要生成。
+# 旧函数（extract_action_items / extract_decisions）保留为纯文本兼容接口；
+# 新链路使用 extract_meeting_insights()，一次从带说话人的分句里抽出：
+#   decisions（决议）、actions（待办，含负责人/截止时间）、points（讨论要点）。
+# 摘要用同一份 insights 作为“结构化依据”，摘要/要点/待办/决议不再各说各话。
+
+def _format_mmss(seconds):
+    """秒 → mm:ss，用于要点来源标注。"""
+    try:
+        total = int(max(0.0, float(seconds or 0)))
+    except (TypeError, ValueError):
+        total = 0
+    return f'{total // 60:02d}:{total % 60:02d}'
+
+
+def item_text(item):
+    """兼容旧字符串条目和新结构化条目（dict）的展示文本。"""
+    if isinstance(item, dict):
+        return str(item.get('text') or item.get('task') or '').strip()
+    return str(item or '').strip()
+
+
+def _segment_sentences(segments):
+    """
+    把带说话人/时间的分句再切成句子，保留 speaker、start_time、end_time。
+
+    ASR 有时把一句话切在两个 segment 里（如「保证十」+「二月十五日上线」），
+    这里会把前一个没有句末标点的片段与后一个片段合并；跨说话人的同一句也合并，
+    但保留 speakers 列表，不丢掉说话人信息。
+    """
+    sentences = []
+    open_sentence = None
+    for seg in segments or []:
+        if not isinstance(seg, dict):
+            continue
+        raw_text = str(seg.get('text') or '').strip()
+        if not raw_text:
+            continue
+        speaker = seg.get('speaker_name') or seg.get('speaker') or 'SPEAKER_00'
+        try:
+            start = float(seg.get('start_time', seg.get('start', 0)) or 0)
+        except (TypeError, ValueError):
+            start = 0.0
+        try:
+            end = float(seg.get('end_time', seg.get('end', start)) or start)
+        except (TypeError, ValueError):
+            end = start
+        if end < start:
+            end = start
+
+        if open_sentence is not None and start - open_sentence['end_time'] > 5.0:
+            sentences.append(open_sentence)
+            open_sentence = None
+
+        total = max(1, len(raw_text))
+        for match in re.finditer(r'[^。！？!?；;]+[。！？!?；;]?', raw_text):
+            piece = match.group(0).strip()
+            if not piece:
+                continue
+            p_start = start + (end - start) * (match.start() / total)
+            p_end = start + (end - start) * (match.end() / total)
+            closed = bool(re.search(r'[。！？!?；;]\s*$', piece))
+            if open_sentence is not None:
+                open_sentence['text'] += piece
+                open_sentence['end_time'] = round(p_end, 2)
+                if speaker not in open_sentence['speakers']:
+                    open_sentence['speakers'].append(speaker)
+                if closed:
+                    sentences.append(open_sentence)
+                    open_sentence = None
+                continue
+            item = {
+                'text': piece,
+                'speaker': speaker,
+                'speakers': [speaker],
+                'start_time': round(p_start, 2),
+                'end_time': round(p_end, 2),
+            }
+            if closed:
+                sentences.append(item)
+            else:
+                open_sentence = item
+    if open_sentence is not None:
+        sentences.append(open_sentence)
+    return sentences
+
+
+def _labeled_transcript(sentences):
+    """[mm:ss] SPEAKER：文本 —— 统一结构化/大模型重写使用的输入。"""
+    return '\n'.join(
+        f"[{_format_mmss(item.get('start_time'))}] {item.get('speaker') or 'SPEAKER_00'}：{item.get('text') or ''}"
+        for item in (sentences or []) if (item.get('text') or '').strip()
+    )
+
+
+_NAME_PATTERN = (
+    r'[\u4e00-\u9fa5]{1,3}(?:总监|经理|主任|部长|老板|组长|主管|书记|主席|院长|校长|科长|处长|局长|老师|总|工)'
+)
+_DEPT_PATTERN = (
+    r'[\u4e00-\u9fa5]{2,8}(?:委员会|部门|团队|中心|小组|科|处|室|部|组)'
+)
+_ACTION_VERB_PATTERN = (
+    r'(?:完成|提交|提供|组织|准备|上线|对接|同步|优化|调整|落实|跟进|安排|培训|评审|'
+    r'整改|确认|补充|部署|测试|修复|更新|梳理|协调|整理|编写|制定|推进|排查|输出|处理|'
+    r'联系|沟通|发送|发出|参加|主持|起草|核对|检查|分派|支援|调研|反馈|推动|复用|出)'
+)
+
+_FIRST_PERSON_RE = re.compile(
+    r'(?:^|[，,。；;]\s*)\s*(?:那|好|行|就)?\s*(?:我们|咱们|我)(?![的国司行方])'
+    r'|(?:我们|咱们|我)(?:这边|这边儿|这里|来|会|可以|能|要|负责|准备|打算|计划|需要|先|就|也|再)'
+)
+
+_DECISION_CUE = re.compile(
+    r'(?:会议|双方|大家|全体|与会人员|一致|我们|咱们)\s*'
+    r'(?:决定|同意|赞成|通过|批准|采纳|议定|明确|要求|决议)'
+    r'|(?:表决|审议)\s*通过|达成一致|形成决议|一致同意'
+    r'|(?:定一下|定下来|定了下来|这么定|就这么定|这么定了|就这么定了|这么办|就这么办|这样定|就这样定|按这个方案|按这个来|按这个办)'
+    r'|(?:决定|决议)(?:如下|为|是)[：:]'
+    r'|(?:批准了|采纳了)'
+)
+
+_ENUM_TOKEN = r'(?:第[一二三四五六七八九十]+|[一二三四五六七八九十]是)'
+_ENUM_SPLIT_RE = re.compile(
+    r'(?:^|[。！？!?；;，,\s])\s*' + _ENUM_TOKEN
+    + r'(?!季度|次|天|周|个月|个|批|阶段|版|轮|条|点|项|部分|步)\s*[、，,：:.\s]*'
+)
+
+_IMPLICIT_DECISION = re.compile(
+    r'(?:先|就|暂|暂时)?\s*(?:放到|挪到|推迟到|延到|放入|排到|定于)\s*[^。！？]{1,24}'
+    r'|(?:调整|改|定)(?:为|成)\s*[^。！？]{1,24}'
+    r'|(?:分成|拆成|分为|分)(?:两|三|四|多|二)(?:期|个?阶段|部分)'
+    r'|(?:按|按照)\s*(?:这个|此|上述|该)?\s*(?:方案|计划|安排)\s*(?:来|执行|办)'
+    r'|(?:从|自)?\s*(?:下周|本周|这周)[一二三四五六日天]?(?:开始|起)\s*[^。！？]{2,}'
+)
+_SOFT_DECISION = re.compile(
+    r'(?:建议|可以考虑|是否|要不要|能不能|可不可以|再讨论|再研究|再议|考虑一下|待定|可能|或许)'
+)
+
+
+def _decision_block_stop(text):
+    """决议块何时结束：问题/寒暄/话题切换。"""
+    text = (text or '').strip()
+    if not text:
+        return True
+    if re.search(r'[？?]\s*$', text):
+        return True
+    if _looks_interrogative(text):
+        return True
+    return bool(re.match(
+        r'^(?:好|那好|那就|行|可以|没问题|大家|散会|谢谢|我补充|补充一下|另外|接下来|下面|'
+        r'下一个议题|再来看|我们再看)', text))
+
+
+def _is_decision_leadin(text):
+    """「那我们定一下下一步的行动计划」这种只有引导语、没有实际结论的句子。"""
+    stripped = _DECISION_CUE.sub('', text or '')
+    stripped = re.sub(r'[，,。：:；;！!？?\s]', '', stripped)
+    stripped = re.sub(r'(?:下一步的?)?(?:行动)?(?:计划|安排|事项|工作|内容|方案)', '', stripped)
+    stripped = re.sub(r'^(?:那|好|行|就|这么|这样|我们|咱们)+', '', stripped)
+    return len(stripped) <= 8
+
+
+def _is_decision_closing(text):
+    """「好，那就这么定了」这类确认收尾，不是一条新决议，也不能拿下一句当决议。"""
+    text = (text or '').strip()
+    if len(text) > 30:
+        return False
+    return bool(re.search(
+        r'(?:那|那就|就)?\s*(?:这么|这样)?\s*(?:(?<!决)定了|定吧|定下来了|定了下来|这么定了|这样定了|这么办吧|就这么办)',
+        text))
+
+
+def _strip_decision_prefix(text):
+    return re.sub(
+        r'^(?:会议|双方|大家|全体|与会人员|一致|我们|咱们)\s*'
+        r'(?:决定|同意|赞成|通过|批准|采纳|议定|明确|要求|决议)[：:，,\s]*',
+        '', text or '').strip()
+
+
+def _split_enumerated_items(text):
+    """把「第一，…第二，…第三，…」切成独立条目；没有枚举标记返回空。"""
+    matches = list(_ENUM_SPLIT_RE.finditer(text or ''))
+    if not matches:
+        return []
+    items = []
+    for index, match in enumerate(matches):
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
+        item = (text[match.end():end] or '').strip(' 、，,：:。；;\n')
+        if item:
+            items.append(item)
+    return items
+
+
+def _add_decision(decisions, text, sentence, evidence=None):
+    condensed = _condense(text, normalize_person=False, max_chars=120)
+    condensed = _strip_decision_prefix(condensed).strip().strip('。；; ')
+    if len(condensed) < 6 or _looks_interrogative(condensed) or _is_decision_leadin(condensed):
+        return
+    for existing in decisions:
+        other = existing.get('text') or ''
+        if condensed == other or _sentence_similarity(condensed, other) >= 0.82:
+            return
+    decisions.append({
+        'text': condensed,
+        'speaker': sentence.get('speaker'),
+        'time': round(float(sentence.get('start_time', 0) or 0), 2),
+        'evidence': (evidence or sentence.get('text') or '')[:500],
+    })
+    if len(decisions) > 8:
+        del decisions[8:]
+
+
+def _extract_decisions_from_sentences(sentences):
+    """从带说话人/时间的句子中提取决议，返回 (decisions, 决策句索引)。"""
+    decisions = []
+    covered = set()
+    total = len(sentences)
+    index = 0
+    while index < total:
+        if index in covered:
+            index += 1
+            continue
+        sentence = sentences[index]
+        text = sentence.get('text') or ''
+        if not _DECISION_CUE.search(text) or _looks_interrogative(text):
+            index += 1
+            continue
+        if _is_decision_closing(text):
+            covered.add(index)
+            index += 1
+            continue
+
+        # 向后找最近的枚举标记；块遇到问题/寒暄就停
+        enum_indices = []
+        for probe in range(index + 1, min(total, index + 11)):
+            probe_text = sentences[probe].get('text') or ''
+            if _ENUM_SPLIT_RE.search(probe_text):
+                enum_indices.append(probe)
+            elif _decision_block_stop(probe_text):
+                break
+
+        if enum_indices:
+            last = max(enum_indices)
+            end = last
+            block = sentences[index:end + 1]
+            block_text = ''.join(item.get('text') or '' for item in block)
+            items = _split_enumerated_items(block_text)
+            if items:
+                for item in items:
+                    # 第一人称的「我周五可以出…」是承诺/待办，不是会议结论；
+                    # 它在待办抽取里会以说话人作为负责人出现，避免两边重复。
+                    if _FIRST_PERSON_RE.search(item):
+                        continue
+                    _add_decision(decisions, item, sentence, evidence=item)
+                covered.update(range(index, end + 1))
+                index = end + 1
+                continue
+
+        # 没有枚举：单句决议；如果本句只是引导语，看下一句
+        candidate = text
+        consumed = 0
+        if _is_decision_leadin(text) and index + 1 < total:
+            nxt = sentences[index + 1]
+            nxt_text = nxt.get('text') or ''
+            if (not _decision_block_stop(nxt_text)
+                    and not _looks_interrogative(nxt_text)
+                    and not _ENUM_SPLIT_RE.search(nxt_text)):
+                candidate = nxt_text
+                consumed = 1
+        _add_decision(decisions, candidate, sentence, evidence=candidate)
+        covered.add(index)
+        if consumed:
+            covered.add(index + 1)
+        index += consumed + 1
+
+    # 没有明显表态词、但语义上是「放到下个版本 / 分两期 / 从下周开始」的决定
+    for offset, sentence in enumerate(sentences):
+        if offset in covered:
+            continue
+        text = sentence.get('text') or ''
+        if not text or _looks_interrogative(text):
+            continue
+        if not _IMPLICIT_DECISION.search(text) or _SOFT_DECISION.search(text):
+            continue
+        if _FIRST_PERSON_RE.search(text):
+            continue
+        _add_decision(decisions, text, sentence, evidence=text)
+        covered.add(offset)
+
+    decisions.sort(key=lambda item: item.get('time') or 0)
+    return decisions, covered
+
+
+def _clean_action_text(text, owner=''):
+    """把动作句收拾成待办条目：去应声/口头禅/人称前缀，保留时间与对象。"""
+    cleaned = _condense(text, normalize_person=False, max_chars=120)
+    if not cleaned:
+        cleaned = (text or '').strip()
+    if owner and cleaned:
+        for pattern in (
+            rf'^(?:请|由|让|叫|安排|交给)\s*{re.escape(owner)}\s*(?:必须|需要|应当|应该|要)?\s*',
+            rf'^{re.escape(owner)}\s*(?:你|您|这边)?\s*(?:必须|需要|应当|应该|要)?\s*',
+            rf'由{re.escape(owner)}\s*(?:负责|牵头|跟进)?\s*',
+        ):
+            cleaned = re.sub(pattern, '', cleaned).strip()
+    cleaned = re.sub(
+        r'^(?:那|好|行|就)?\s*(?:我们|咱们|我)(?:这边|这边儿|这里)?\s*'
+        r'(?:先|就|也|再|会|可以|能|要|来|负责|打算|计划|需要|尽量|争取|务必)?\s*',
+        '', cleaned).strip()
+    cleaned = re.sub(
+        r'(?:今天|本次)的?会议就到这里[，,]?\s*(?:散会|结束)[。！!]?$', '', cleaned).strip()
+    cleaned = re.sub(r'(?:就这样|那就这样)[，,]?\s*散会[。！!]?$', '', cleaned).strip()
+    return cleaned or (text or '').strip()
+
+
+def _extract_deadline_text(text):
+    """从动作句里提取时间节点（去重，最多两个）。"""
+    normalized = _spoken_to_written(text or '')
+    patterns = (
+        r'(?:本|这|下|下下|上)?周[一二三四五六日天](?:之?前|以前|内)?',
+        r'(?:本|这|下|下下)周(?!周?[一二三四五六日天])(?:内|之内|以内|前|之前|以前)?',
+        r'(?:今|明|后)天(?:之前|以前|前)?',
+        r'\d{1,2}月\d{1,2}[日号](?:之前|以前|前)?',
+        r'\d{1,2}月(?:底|初|中)(?:之前|以前|前)?',
+        r'(?<![\d一二三四五六七八九十])(?:本|下|这)?月(?:底|初|中)(?:之前|以前|前)?',
+        r'\d+(?:\.\d+)?(?:个)?(?:工作日|周|月|天)(?:之内|以内|内|之前|以前|前)?',
+        r'(?:尽快|尽早|立刻|马上|随时|稍后|回头|随后)',
+    )
+    found = []
+    for pattern in patterns:
+        for match in re.finditer(pattern, normalized):
+            value = match.group(0).strip('，,。 ')
+            if value and value not in found:
+                found.append(value)
+    return '、'.join(found[:2])
+
+
+def _find_explicit_owner(text):
+    """找句子中明确写出的负责人（「由王经理负责」「请各部门必须…」）。"""
+    text = text or ''
+    match = re.search(r'(?:由|请|让|叫|安排|交给)\s*(' + _NAME_PATTERN + '|' + _DEPT_PATTERN + ')', text)
+    if match:
+        return match.group(1).strip()
+    match = re.search(
+        r'(' + _NAME_PATTERN + '|' + _DEPT_PATTERN + r')\s*(?:你|您|这边)?\s*'
+        r'(?:负责|牵头|跟进|落实|对接|准备|同步|协调|安排|确认|组织|完成|提供|输出|处理|'
+        r'排查|修复|更新|整理|编写|制定|推进|测试|提交)',
+        text)
+    if match:
+        return match.group(1).strip()
+    match = re.search(
+        r'(' + _NAME_PATTERN + '|' + _DEPT_PATTERN + r')\s*(?:需要|必须|应当|应该|务必要?|要)\s*'
+        r'[^。！？]{0,16}?' + _ACTION_VERB_PATTERN,
+        text)
+    if match:
+        return match.group(1).strip()
+    return ''
+
+
+def _merge_action_fields(existing, incoming):
+    if incoming.get('owner_source') == 'explicit' and existing.get('owner_source') != 'explicit':
+        existing['owner'] = incoming.get('owner')
+        existing['owner_source'] = 'explicit'
+    elif not existing.get('owner') and incoming.get('owner'):
+        existing['owner'] = incoming.get('owner')
+        existing['owner_source'] = incoming.get('owner_source')
+    if not existing.get('deadline') and incoming.get('deadline'):
+        existing['deadline'] = incoming.get('deadline')
+    if len(incoming.get('task') or '') > len(existing.get('task') or ''):
+        existing['task'] = incoming.get('task')
+    if not existing.get('evidence') and incoming.get('evidence'):
+        existing['evidence'] = incoming.get('evidence')
+    if incoming.get('time') is not None and existing.get('time') is None:
+        existing['time'] = incoming.get('time')
+
+
+def _merge_action(actions, action):
+    task = action.get('task') or ''
+    for existing in actions:
+        other = existing.get('task') or ''
+        if not task or not other:
+            continue
+        if task == other or ((task in other or other in task)
+                             and min(len(task), len(other)) / max(len(task), len(other), 1) >= 0.6):
+            _merge_action_fields(existing, action)
+            return
+        if _sentence_similarity(task, other) >= 0.8:
+            _merge_action_fields(existing, action)
+            return
+    actions.append(action)
+
+
+def _extract_actions_from_sentences(sentences):
+    """从带说话人/时间的句子中提取待办（负责人来自说话人或显式人名）。"""
+    actions = []
+    for index, sentence in enumerate(sentences):
+        text = sentence.get('text') or ''
+        if not text or _looks_interrogative(text):
+            continue
+        if re.search(r'我(?:先)?(?:补充|提|说|讲|介绍)(?:一点|一下|一句|几句)', text):
+            continue
+        if '建议' in text and not re.search(
+                r'(?:我来|我负责|我会|我们(?:来|会|将|负责)|我决定|我们决定|同意|就这么定)', text):
+            continue
+
+        owner = _find_explicit_owner(text)
+        owner_source = 'explicit' if owner else ''
+        if not owner:
+            if not _FIRST_PERSON_RE.search(text):
+                continue
+            if (re.search(r'(?:已经|已完成|完成了|之前|刚才|上次|昨天|上周|目前|现在|截至)', text)
+                    and not re.search(r'(?:下周|本周|这周|明天|今天|月底|周[一二三四五六日天]|'
+                                      r'计划|打算|会|要|可以|需要|我来|我负责)', text)):
+                continue
+            if (re.search(r'(?:我觉得|我认为|我看|我希望|我猜|我担心)', text)
+                    and not re.search(r'(?:我来|我负责|我会|我们(?:来|会|将|负责|打算|计划|需要)|我要|我必须)', text)):
+                continue
+            owner = sentence.get('speaker') or '待确认'
+            owner_source = 'speaker'
+
+        if not re.search(_ACTION_VERB_PATTERN, text):
+            continue
+
+        task = _clean_action_text(text, owner if owner_source == 'explicit' else '')
+        if not task or len(task) < 4:
+            continue
+        deadline = _extract_deadline_text(task)
+        action = {
+            'task': task,
+            'owner': owner,
+            'owner_source': owner_source,
+            'deadline': deadline,
+            'speaker': sentence.get('speaker'),
+            'time': round(float(sentence.get('start_time', 0) or 0), 2),
+            'evidence': text,
+        }
+        _merge_action(actions, action)
+
+    actions.sort(key=lambda item: item.get('time') or 0)
+    return actions[:10]
+
+
+def _select_discussion_points(sentences, decisions, actions, keywords=None, max_points=None):
+    """从同一批句子里挑讨论要点，保留 speaker/time；避开决议/待办重复。"""
+    if not sentences:
+        return []
+    texts = [item.get('text') or '' for item in sentences]
+    total_seconds = max((item.get('end_time') or 0) for item in sentences)
+    if max_points is None:
+        max_points = min(12, max(8, 8 + int(total_seconds // 300)))
+    global_key_texts = extract_key_sentences_from_list(texts, top_n=max_points * 3)
+    # 时间覆盖：整场会均分若干时间桶，每桶至少放一个要点候选，避免 TextRank 只选前半场
+    bucket_firsts = []
+    if total_seconds >= 60 and len(sentences) >= 8:
+        bucket_count = min(4, max(2, max_points // 2))
+        for bucket in range(bucket_count):
+            start_t = total_seconds * bucket / bucket_count
+            end_t = total_seconds * (bucket + 1) / bucket_count
+            indexes = []
+            for idx, item in enumerate(sentences):
+                start = item.get('start_time') or 0
+                if (bucket == bucket_count - 1 and start >= start_t) or start_t <= start < end_t:
+                    indexes.append(idx)
+            if not indexes:
+                continue
+            bucket_sentences = [texts[idx] for idx in indexes]
+            picked = extract_key_sentences_from_list(
+                bucket_sentences, top_n=min(2, len(bucket_sentences)))
+            if picked:
+                bucket_firsts.append(picked[0])
+    top_texts = bucket_firsts + global_key_texts
+    by_text = {}
+    for index, text in enumerate(texts):
+        by_text.setdefault(text, []).append(index)
+    fact_texts = [item_text(d) for d in (decisions or [])]
+    fact_texts += [item_text(a) for a in (actions or [])]
+    fact_texts = [fact for fact in fact_texts if fact]
+
+    points = []
+    used_indices = set()
+    for text in top_texts:
+        if len(points) >= max_points:
+            break
+        candidates = by_text.get(text) or []
+        chosen = next((idx for idx in candidates if idx not in used_indices), None)
+        if chosen is None:
+            continue
+        sentence = sentences[chosen]
+        raw = sentence.get('text') or ''
+        if _looks_interrogative(raw) or _is_decision_leadin(raw) or _is_decision_closing(raw):
+            continue
+        body = _condense(raw)
+        if len(body) < MINUTES_ITEM_MIN_CHARS:
+            continue
+        if any(_sentence_similarity(body, point['text']) > 0.5 for point in points):
+            continue
+        if fact_texts and any(_sentence_similarity(body, fact) > 0.75 for fact in fact_texts):
+            continue
+        points.append({
+            'text': body,
+            'speaker': sentence.get('speaker'),
+            'time': sentence.get('start_time'),
+            'evidence': raw,
+        })
+        used_indices.add(chosen)
+
+    if not points:
+        for sentence in sentences:
+            if len(points) >= min(max_points, 3):
+                break
+            raw = sentence.get('text') or ''
+            if _looks_interrogative(raw):
+                continue
+            body = _condense(raw)
+            if len(body) >= MINUTES_ITEM_MIN_CHARS:
+                points.append({
+                    'text': body,
+                    'speaker': sentence.get('speaker'),
+                    'time': sentence.get('start_time'),
+                    'evidence': raw,
+                })
+    points.sort(key=lambda point: point.get('time') or 0)
+    return points
+
+
+def extract_meeting_insights(segments, language='zh', keywords=None, max_points=None):
+    """
+    从带说话人/时间的分句里一次抽出统一结构：
+        sentences  —— 合并后的句子（speaker/start_time/end_time）
+        decisions  —— 决议（text/speaker/time/evidence）
+        actions    —— 待办（task/owner/owner_source/deadline/speaker/time/evidence）
+        points     —— 讨论要点（text/speaker/time/evidence）
+        labeled_text —— 带时间和说话人的完整文本（供大模型/调试使用）
+    """
+    sentences = _segment_sentences(segments or [])
+    if not sentences:
+        return {'sentences': [], 'decisions': [], 'actions': [], 'points': [],
+                'labeled_text': ''}
+    decisions, decision_indices = _extract_decisions_from_sentences(sentences)
+    actions = _extract_actions_from_sentences(sentences)
+    points = _select_discussion_points(sentences, decisions, actions,
+                                       keywords=keywords, max_points=max_points)
+    return {
+        'sentences': sentences,
+        'decisions': decisions,
+        'actions': actions,
+        'points': points,
+        'labeled_text': _labeled_transcript(sentences),
+    }
+
+
+# ------------------------------------------------------------------ 数字/单位一致性
+
+def _audit_number_text(text):
+    """把中文数字改写成阿拉伯数字，并统一「百分之65 / 65%」。"""
+    normalized = _spoken_to_written(text or '')
+    normalized = re.sub(
+        r'百分之\s*([零〇一二两三四五六七八九十百千点]+)',
+        lambda match: (_cn_number(match.group(1)) or match.group(1)) + '%',
+        normalized)
+    normalized = re.sub(r'百分之\s*(\d+(?:\.\d+)?)', r'\1%', normalized)
+    return normalized
+
+
+def _audit_number_tokens(text):
+    normalized = _audit_number_text(text)
+    tokens = []
+    for match in re.finditer(r'(?<![A-Za-z0-9])[Vv]\s*(\d+(?:\.\d+)+)', normalized):
+        tokens.append('v' + match.group(1))
+    unit_pattern = re.compile(
+        r'(\d+(?:\.\d+)?)\s*(万|亿)?\s*'
+        r'(个月|分钟|小时|秒|天|周|月|年|日|号|人|位|条|个|次|份|项|台|元|期|%|GB|MB|KB|星期)')
+    for match in unit_pattern.finditer(normalized):
+        if match.start() > 0 and normalized[match.start() - 1] == '第':
+            continue
+        value = float(match.group(1))
+        multiplier = match.group(2)
+        if multiplier == '万':
+            value *= 10000
+        elif multiplier == '亿':
+            value *= 100000000
+        unit = match.group(3)
+        if unit == '号':
+            unit = '日'
+        elif unit == '星期':
+            unit = '周'
+        number = f'{value:.10g}'
+        tokens.append(f'{number}{unit}')
+    return tokens
+
+
+def audit_numeric_consistency(generated, source):
+    """
+    检查生成文本里出现的数字/单位是否都能在原文中找到。
+
+    只做“生成文本 ⊆ 原文数字”的保守校验：例如原文「七天」生成「七周」会被拦下；
+    不要求原文所有数字都被摘要覆盖。返回 {'ok', 'missing', 'generated', 'source'}。
+    """
+    generated_tokens = _audit_number_tokens(generated)
+    source_tokens = set(_audit_number_tokens(source))
+    missing = []
+    for token in generated_tokens:
+        if token not in source_tokens and token not in missing:
+            missing.append(token)
+    return {
+        'ok': not missing,
+        'missing': missing,
+        'generated': generated_tokens,
+        'source': sorted(source_tokens),
+    }
+
+
+def _summary_facts_from_insights(insights, max_chars=360):
+    """把同一份结构化结果压成摘要提示/降级摘要可用的“事实依据”。"""
+    if not insights:
+        return ''
+    parts = []
+    decisions = [item_text(d) for d in (insights.get('decisions') or [])]
+    decisions = [text for text in decisions if text]
+    if decisions:
+        parts.append('决议：' + '；'.join(decisions[:4]))
+    actions = []
+    for action in insights.get('actions') or []:
+        if isinstance(action, dict):
+            task = item_text(action)
+            owner = action.get('owner') or ''
+            deadline = action.get('deadline') or ''
+            if owner.startswith('SPEAKER_'):
+                owner = ''
+            meta = '，'.join(part for part in (owner, deadline) if part)
+            actions.append(f'{task}（{meta}）' if meta else task)
+        elif action:
+            actions.append(str(action))
+    if actions:
+        parts.append('待办：' + '；'.join(actions[:4]))
+    points = [str(p.get('text') or '') for p in (insights.get('points') or [])]
+    points = [text for text in points if text]
+    if points:
+        parts.append('要点：' + '；'.join(points[:4]))
+    return '\n'.join(parts)[:max_chars]
 
 
 # 实体覆盖判据的样本量下限与阈值。
@@ -1569,18 +2286,22 @@ def text_models_enabled():
 
 
 def generate_summary(text, max_length=500, language='zh', use_model=None,
-                     keywords=None, topics=None):
+                     keywords=None, topics=None, insights=None):
     """
     生成会议摘要：优先使用大模型（Qwen2.5 → mT5），降级使用 TextRank
     策略：
     1. 先用TextRank提取关键句（确保内容准确）
     2. 尝试用大模型生成精炼摘要
-    3. 如果大模型产生幻觉或失败，降级使用TextRank结果
+    3. 如果大模型产生幻觉、数字不一致或失败，降级使用TextRank结果
     4. 第三人称转换 + 结构化输出
 
     keywords / topics 可传入调用方已经算好的结果：关键词与主题在分析流水线里
     本来就要算一遍，这里再算一次纯属重复（主题分析要跑句向量模型和输出，
     重复算一次实测多花 1~3 秒）。
+
+    insights 是 extract_meeting_insights() 的统一结构：
+      - 作为大模型摘要的「结构化依据」；
+      - 大模型失败/数字不一致时，用同一份决议/待办生成降级摘要。
     """
     print(f'=== generate_summary called === text length: {len(text)}')
     if not text or len(text.strip()) < 20:
@@ -1643,18 +2364,28 @@ def generate_summary(text, max_length=500, language='zh', use_model=None,
 
     # ====== 第二步：尝试大模型生成摘要（Qwen2.5优先，mT5备选） ======
     model_summary = None
+    facts = _summary_facts_from_insights(insights)
     if use_model:
-        # 用覆盖全文的抽样文本，避免长会议只总结开头
-        digest = _coverage_digest(text, sentences)
+        # 用覆盖全文的抽样文本，避免长会议只总结开头；有结构化依据时略收窄 digest，
+        # 避免把事实依据挤出 2048 token 的输入窗口。
+        digest = _coverage_digest(text, sentences, limit=1300 if facts else None)
         # 优先Qwen2.5
-        qwen_result = _qwen_summarize(digest, max_length=max_length)
-        if qwen_result and len(qwen_result) > 20 and not _is_hallucinated(qwen_result, text):
+        qwen_result = _qwen_summarize(digest, max_length=max_length, facts=facts)
+        qwen_audit = audit_numeric_consistency(qwen_result, text) if qwen_result else None
+        if (qwen_result and len(qwen_result) > 20
+                and not _is_hallucinated(qwen_result, text)
+                and qwen_audit and qwen_audit['ok']):
             model_summary = qwen_result
             print(f'[摘要模型] Qwen2.5生成成功: {qwen_result[:80]}...')
         else:
+            if qwen_result and qwen_audit and not qwen_audit['ok']:
+                print(f'[摘要模型] Qwen2.5数字/单位与原文不一致 {qwen_audit["missing"]}，改用抽取式摘要')
             # 备选mT5
             mt5_result = _mt5_summarize(digest[:1500], max_length=200)
-            if mt5_result and len(mt5_result) > 20 and not _is_hallucinated(mt5_result, text):
+            mt5_audit = audit_numeric_consistency(mt5_result, text) if mt5_result else None
+            if (mt5_result and len(mt5_result) > 20
+                    and not _is_hallucinated(mt5_result, text)
+                    and mt5_audit and mt5_audit['ok']):
                 model_summary = mt5_result
                 print(f'[摘要模型] mT5生成成功')
 
@@ -1682,8 +2413,15 @@ def generate_summary(text, max_length=500, language='zh', use_model=None,
                     opening = f"本次会议围绕{topic_desc}展开讨论。"
                 summary_parts.append(opening)
 
+        # 降级摘要也优先用统一结构里的讨论要点，而不是再从原文重选一遍
+        core_source = processed_sents
+        if insights:
+            point_texts = [item_text(point) for point in (insights.get('points') or [])]
+            point_texts = [text for text in point_texts if text]
+            if point_texts:
+                core_source = point_texts
         core_sents = []
-        for sent in processed_sents:
+        for sent in core_source:
             if summary_parts and _sentence_similarity(sent, summary_parts[0]) > 0.4:
                 continue
             if len(sent) < 15:
@@ -1694,7 +2432,29 @@ def generate_summary(text, max_length=500, language='zh', use_model=None,
 
         summary_parts.extend(core_sents)
 
-        action_items = extract_action_items(text, language=language)
+        if insights:
+            decision_items = [item_text(d) for d in (insights.get('decisions') or [])]
+            action_items = [item_text(a) for a in (insights.get('actions') or [])]
+        else:
+            decision_items = []
+            action_items = extract_action_items(text, language=language)
+
+        if decision_items:
+            unique_decisions = []
+            for decision in decision_items[:3]:
+                decision_narrative = _convert_to_narrative(decision)
+                decision_clean = _clean_summary_text(decision_narrative)
+                is_dup = False
+                for existing in summary_parts:
+                    if _sentence_similarity(decision_clean, existing) > 0.5:
+                        is_dup = True
+                        break
+                if not is_dup and len(decision_clean) > 8:
+                    unique_decisions.append(decision_clean)
+            if unique_decisions:
+                decision_desc = '；'.join(unique_decisions[:2])
+                summary_parts.append(f"会议形成决议：{decision_desc}")
+
         if action_items:
             unique_actions = []
             for ai in action_items[:3]:
@@ -1729,6 +2489,9 @@ def generate_summary(text, max_length=500, language='zh', use_model=None,
     if not summary.endswith('。') and len(summary) < max_length and len(summary) > 5:
         summary += '。'
 
+    audit = audit_numeric_consistency(summary, text)
+    if not audit['ok']:
+        print(f'[摘要] 最终摘要仍有数字/单位不一致: {audit["missing"]}')
     print(f'=== generate_summary result ===: {summary[:200]}...')
     return summary
 
@@ -1895,7 +2658,7 @@ def _clean_final_summary(summary):
 _INTERROGATIVE_MARKERS = (
     '什么', '怎么', '怎样', '多少', '多长时间', '多久', '哪', '几', '是否',
     '吗', '呢', '吧？', '为什么', '如何', '能不能', '可不可以', '要不要',
-    '考虑一下', '再说', '看看', '问一下', '咨询一下', '了解一下',
+    '有没有', '考虑一下', '再说', '看看', '问一下', '咨询一下', '了解一下',
 )
 
 # 只在句首或分句首出现的决议引导词。

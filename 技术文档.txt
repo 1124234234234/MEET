@@ -1,7 +1,7 @@
 会议室智能合规分析系统 技术文档
 
-文档版本：v3.0
-更新日期：2026-10-08
+文档版本：v3.1
+更新日期：2026-12-17
 适用范围：会议音频分析与合规比对（语音侧）
 配套文档：README.md（架构与实测指标）、API_DOC.md（接口）、
           功能检验报告.txt（验证证据）、实验说明书.txt（实验记录）
@@ -975,3 +975,62 @@
   3. 摘要加速：int8 量化或更小模型，或流式生成
   4. 并发与部署：引入任务队列支持批量分析；容器化部署
   5. 前端：重构为组件化框架，提升交互体验
+
+十一、2026-12-17 纪要结构化与数字校验改造
+
+11.1 原问题
+
+  旧链路：摘要、讨论要点、待办、决议是四条互不相通的路径。
+  - 论文/评测中 90 场会议：decisions 非空 0 场、action_items 非空 2 场；
+  - 输入只有拼接后的 full_text，没有说话人与时间戳；
+  - 会议 104 的摘要把原文「七天/十天」写成「七周/十周」，
+    而 ASR 层面的「并发一千→并发一天」也会原样进入摘要；
+  - distill_minutes 接收 decisions/actions 参数但未使用。
+
+11.2 新链路（modules/text_analyzer.py）
+
+  extract_meeting_insights(segments) 一次产出统一结构：
+    sentences    合并后的句子（speaker / start_time / end_time / speakers）
+    decisions    {text, speaker, time, evidence}
+    actions      {task, owner, owner_source, deadline, speaker, time, evidence}
+    points       {text, speaker, time, evidence}
+
+  - 先合并被 ASR 切开、或跨 segment 的句子（保留 speakers 列表）；
+  - 决议：显式表态（会议决定/一致同意/表决通过）+ 隐含定案
+    （定一下/就这么定/分两期/放到…版本/从下周一开始）+ 枚举拆分
+    （第一/第二/第三、一是/二是/三是），过滤疑问句与「好，那就这么定了」这类收尾确认；
+  - 待办：显式负责人（由王经理负责/请各部门必须…）或第一人称承诺
+    （我来协调/我这边周五可以出/我们打算下周…）；负责人优先显式人名，否则取说话人；
+    截止时间提取本周五/下周三/两周内/11月30日前等；状态汇报与建议不计入；
+  - 讨论要点：TextRank + 时间桶覆盖（每个时间桶至少一个候选），末尾附（SPEAKER_xx，mm:ss）；
+  - 摘要：generate_summary(..., insights=insights) 把同一份决议/待办/要点作为
+    「结构化依据」；大模型输出经过 _is_hallucinated + 数字一致性校验；
+    失败则退回使用同一份结构的抽取式摘要；
+  - action_items / decisions 以结构化 JSON 入库；旧字符串条目兼容渲染。
+
+11.3 数字/单位一致性（audit_numeric_consistency）
+
+  - 先把中英文数字、百分比、版本号规范化（七天/7天、百分之九十二点三/92.3%、
+    V2.1/v二点一、万/亿展开）；
+  - 抽取带单位的数字与版本号，要求生成文本里的每个数字/单位都能在原文中找到；
+  - 摘要与模型改写分别校验：不通过就丢弃该次模型输出，退回规则/抽取式结果；
+  - 注意：它只能拦截「生成阶段」改写出来的数字错误；ASR 把「一千」识别成「一天」
+    属于识别错误，需热词/上下文纠错或人工校对，不在本校验能力内。
+
+11.4 历史回填与兼容
+
+  - reanalyze_minutes.py：从已有转写回填 actions/decisions/minutes_body 并重写文档，
+    不需要重新识别音频；--dry-run 先看变化；--fix-summaries 只修正数字不一致的旧摘要；
+    --distill 才加载大模型改写；
+  - 旧会议字段仍可能是字符串；models.to_dict / 前端 / 报告 / 文档渲染都兼容两代格式；
+  - RECORDS_ROOT 环境变量可把文档目录指向独立位置（测试隔离用）。
+
+11.5 本轮验证
+
+  - 90 场历史会议回填后：decisions 非空 42 场（改造前 0），actions 非空 57 场（改造前 2）；
+    总条目 44 条决议 / 107 条待办；3 条摘要因数字/单位不一致而按原文重建；
+  - 新增 tests/test_minutes_quality.py：22/22 通过（不加载模型）；
+  - tests/test_meeting_documents.py：74/74（使用临时数据库和临时 RECORDS_ROOT 隔离）；
+  - tests/test_text_analyzer.py：4/4（ENABLE_TEXT_MODELS=false）；
+  - 语音链路中与文本/接口相关的选定用例（决议/待办/疑问过滤/摘要/报告）通过；
+  - 本轮可用内存约 4.9GB，未重跑需要加载 FunASR/Qwen 的重型测试；上线前应在空闲环境复测。

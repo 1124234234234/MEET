@@ -690,6 +690,30 @@
                 .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
         }
 
+        // 待办/决议现在是结构化对象（含负责人/时间/说话人）；兼容旧的字符串条目。
+        function itemText(item) {
+            if (item && typeof item === 'object') {
+                return item.text || item.task || '';
+            }
+            return item === undefined || item === null ? '' : String(item);
+        }
+
+        function decisionMeta(item) {
+            if (!item || typeof item !== 'object') return '';
+            const parts = [];
+            if (item.speaker) parts.push(item.speaker);
+            if (item.time !== undefined && item.time !== null) parts.push(formatTime(item.time));
+            return parts.join('，');
+        }
+
+        function actionMeta(item) {
+            if (!item || typeof item !== 'object') return '';
+            const parts = [];
+            if (item.owner) parts.push('负责人：' + item.owner);
+            if (item.deadline) parts.push('时间：' + item.deadline);
+            return parts.join('；');
+        }
+
         function inlineMd(text) {
             // 只处理我们自己生成的 Markdown：**加粗** 与 `代码`
             return escapeHtml(text)
@@ -1108,16 +1132,28 @@
             const actionEl = document.getElementById('action-items-detail');
             if (actionEl) {
                 if (actionItems.length || decisions.length) {
+                    const decisionHtml = decisions.map(d => {
+                        const meta = decisionMeta(d);
+                        return `<div style="font-size:13px; margin:4px 0;">• ${escapeHtml(itemText(d))}`
+                            + (meta ? `<span style="color:#999; font-size:12px; margin-left:6px;">（${escapeHtml(meta)}）</span>` : '')
+                            + '</div>';
+                    }).join('');
+                    const actionHtml = actionItems.map(a => {
+                        const meta = actionMeta(a);
+                        return `<div style="font-size:13px; margin:4px 0;">• ${escapeHtml(itemText(a))}`
+                            + (meta ? `<span style="color:#999; font-size:12px; margin-left:6px;">${escapeHtml(meta)}</span>` : '')
+                            + '</div>';
+                    }).join('');
                     actionEl.innerHTML = `
                         ${decisions.length ? `
                             <div class="result-card" style="padding:12px; margin-bottom:10px; border-left:4px solid #1890ff;">
                                 <div style="font-weight:600; color:#1890ff; margin-bottom:6px;">决议结论</div>
-                                ${decisions.map(d => `<div style="font-size:13px; margin:4px 0;">• ${d}</div>`).join('')}
+                                ${decisionHtml}
                             </div>` : ''}
                         ${actionItems.length ? `
                             <div class="result-card" style="padding:12px; border-left:4px solid #faad14;">
                                 <div style="font-weight:600; color:#d48806; margin-bottom:6px;">待办事项</div>
-                                ${actionItems.map(a => `<div style="font-size:13px; margin:4px 0;">• ${a}</div>`).join('')}
+                                ${actionHtml}
                             </div>` : ''}
                     `;
                 } else {

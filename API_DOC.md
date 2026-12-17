@@ -148,8 +148,19 @@ print(resp.json())
       "positive_score": 0.5,
       "negative_score": 0.5
     },
-    "action_items": ["必须在本周五之前提交整改报告"],
-    "decisions": ["会议决定下周组织一次全员合规培训"],
+    "action_items": [
+      {
+        "task": "提交整改报告", "owner": "各部门", "owner_source": "explicit",
+        "deadline": "本周五", "speaker": "SPEAKER_00", "time": 12.5,
+        "evidence": "请各部门必须在本周五之前提交整改报告。"
+      }
+    ],
+    "decisions": [
+      {
+        "text": "下周组织一次全员合规培训", "speaker": "SPEAKER_01", "time": 31.2,
+        "evidence": "会议决定下周组织一次全员合规培训。"
+      }
+    ],
     "audio_quality": {
       "noise_reduction": 44.51,
       "snr_before": 34.43,
@@ -211,7 +222,8 @@ print(resp.json())
 | `compliance_report` | 合规比对结果；未开启合规检查或知识库为空时为 `null` |
 | `risk_time_markers` | 风险内容出现的**音视频时间节点**，用于回溯核查 |
 | `point_time_markers` | 必传要点被覆盖的时间节点 |
-| `action_items` / `decisions` | 待办事项 / 决议结论 |
+| `action_items` | 待办事项：结构化条目 `{task, owner, owner_source, deadline, speaker, time, evidence}`；`owner` 优先取显式人名，否则取说话人；`owner_source` 为 `explicit`/`speaker`。历史记录中仍可能是字符串，兼容读取 |
+| `decisions` | 决议结论：结构化条目 `{text, speaker, time, evidence}`；历史记录中仍可能是字符串 |
 
 **常见错误响应**
 
@@ -316,8 +328,13 @@ GET /api/meetings/{meeting_id}
     "id": 86, "title": "未命名会议", "duration": 44,
     "status": "finished", "total_score": 66.47, "score_level": "合格",
     "summary": "……", "keywords": [], "topics": [], "sentiment": {},
-    "action_items": ["必须在本周五之前提交整改报告"],
-    "decisions": ["会议决定下周组织一次全员合规培训"],
+    "action_items": [
+      {"task": "提交整改报告", "owner": "各部门", "owner_source": "explicit",
+       "deadline": "本周五", "speaker": "SPEAKER_00", "time": 12.5, "evidence": "……"}
+    ],
+    "decisions": [
+      {"text": "下周组织一次全员合规培训", "speaker": "SPEAKER_01", "time": 31.2, "evidence": "……"}
+    ],
     "transcriptions": [
       { "id": 1, "speaker": "SPEAKER_00", "text": "……",
         "start_time": 0.0, "end_time": 2.06, "confidence": 1.0, "language": "zh" }
@@ -619,8 +636,13 @@ Content-Type: application/json
   "data": {
     "summary": "……",
     "keywords": [], "topics": [], "sentiment": {},
-    "action_items": ["请各部门落实整改"],
-    "decisions": ["会议决定下周开展合规培训"]
+    "action_items": [
+      {"task": "落实整改", "owner": "各部门", "owner_source": "explicit",
+       "deadline": "", "speaker": "SPEAKER_00", "time": 0, "evidence": "……"}
+    ],
+    "decisions": [
+      {"text": "下周开展合规培训", "speaker": "SPEAKER_00", "time": 0, "evidence": "……"}
+    ]
   }
 }
 ```

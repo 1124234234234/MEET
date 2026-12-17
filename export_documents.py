@@ -66,7 +66,7 @@ def minutes_body_for(meeting, segments, distill=False):
             decisions=json.loads(meeting.decisions) if meeting.decisions else [],
             actions=json.loads(meeting.action_items) if meeting.action_items else [],
             keywords=json.loads(meeting.keywords) if meeting.keywords else [],
-            use_model=bool(distill),
+            use_model=bool(distill), segments=segments,
         )
         if body:
             meeting.minutes_body = json.dumps(body, ensure_ascii=False)

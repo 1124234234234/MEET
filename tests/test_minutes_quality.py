@@ -1,0 +1,205 @@
+# -*- coding: utf-8 -*-
+"""
+纪要质量回归测试：说话人/时间戳、统一结构、待办/决议召回、数字校验、兼容旧格式。
+
+不加载任何语音/大模型，纯规则与文档渲染，几秒内跑完：
+    python tests/test_minutes_quality.py
+"""
+import json
+import os
+import shutil
+import sys
+import tempfile
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, BASE_DIR)
+
+RESULTS = []
+
+
+def record(name, passed, detail=''):
+    RESULTS.append((name, bool(passed), detail))
+    print(f'  [{"PASS" if passed else "FAIL"}] {name}' + (f' — {detail}' if detail else ''))
+    return bool(passed)
+
+
+SEGMENTS = [
+    {'speaker': 'SPEAKER_01', 'start_time': 0.0, 'end_time': 5.0,
+     'text': '那我们定一下下一步的行动计划。'},
+    {'speaker': 'SPEAKER_01', 'start_time': 5.0, 'end_time': 12.0,
+     'text': '第一，知识库自动入库分两期，基础版两周内完成，保证十二月十五日上线。'},
+    {'speaker': 'SPEAKER_00', 'start_time': 12.0, 'end_time': 18.0,
+     'text': '第二，三个新增需求并行开发，两周内交付。'},
+    {'speaker': 'SPEAKER_01', 'start_time': 18.0, 'end_time': 25.0,
+     'text': '第三，下周一开始做全链路联调，十一月三十日前完成测试。'},
+    {'speaker': 'SPEAKER_02', 'start_time': 25.0, 'end_time': 30.0,
+     'text': '我这边周五可以出一个可演示的版本。'},
+    {'speaker': 'SPEAKER_01', 'start_time': 30.0, 'end_time': 34.0,
+     'text': '好，那就这么定了。'},
+    {'speaker': 'SPEAKER_01', 'start_time': 34.0, 'end_time': 40.0,
+     'text': '下周三的评审由王经理负责对接演示版本。'},
+    {'speaker': 'SPEAKER_02', 'start_time': 40.0, 'end_time': 45.0,
+     'text': '请理工介绍一下技术这边的情况。'},
+    {'speaker': 'SPEAKER_00', 'start_time': 45.0, 'end_time': 50.0,
+     'text': '企业文档自动入库目前只完成了百分之四十，可能需要延期两周。'},
+    {'speaker': 'SPEAKER_00', 'start_time': 50.0, 'end_time': 55.0,
+     'text': '目前项目整体开发进度达到了百分之六十五。'},
+]
+
+
+def find_action(actions, keyword):
+    for action in actions:
+        task = action.get('task') or ''
+        if keyword in task:
+            return action
+    return None
+
+
+def test_unified_insights():
+    print('\n[1] 统一结构化：说话人/时间/待办/决议/要点')
+    from modules.text_analyzer import extract_meeting_insights
+
+    insights = extract_meeting_insights(SEGMENTS)
+    decisions = insights.get('decisions') or []
+    actions = insights.get('actions') or []
+    points = insights.get('points') or []
+
+    decision_text = '\n'.join(d.get('text', '') for d in decisions)
+    record('决议不再为空（枚举工作计划被拆成独立决议）', len(decisions) >= 3,
+           f'{len(decisions)} 条')
+    record('决议包含「分两期 / 新增需求 / 联调」',
+           all(kw in decision_text for kw in ('分两期', '新增需求', '联调')),
+           decision_text[:100])
+    record('决议带说话人和时间',
+           all(d.get('speaker') and d.get('time') is not None for d in decisions))
+
+    first_person = next(
+        (a for a in actions if a.get('owner_source') == 'speaker'
+         and '演示' in (a.get('task') or '')), None)
+    record('第一人称承诺成为待办', first_person is not None, str(actions)[:160])
+    record('第一人称待办负责人=说话人',
+           first_person and first_person.get('owner') == 'SPEAKER_02',
+           str(first_person))
+    record('第一人称待办带截止时间「周五」',
+           first_person and '周五' in (first_person.get('deadline') or ''),
+           str(first_person))
+    review = find_action(actions, '对接演示版本')
+    record('显式「由王经理负责」成为待办且负责人正确',
+           review is not None and review.get('owner') == '王经理', str(review))
+    record('显式待办截止时间「下周三」',
+           review and '下周三' in (review.get('deadline') or ''), str(review))
+    record('提问「请理工介绍一下」不被当成待办',
+           all('介绍一下' not in (a.get('task') or '') for a in actions))
+    record('状态汇报「完成了百分之四十」不被当成待办',
+           all('百分之四十' not in (a.get('task') or '') for a in actions))
+    record('每条待办都有说话人和时间',
+           all(a.get('speaker') and a.get('time') is not None for a in actions))
+    record('要点数量与来源可用', len(points) >= 1 and bool(points[0].get('text')),
+           f'{len(points)} 条')
+
+    # 说话人/时间进入讨论要点
+    from modules.text_analyzer import distill_minutes
+    body = distill_minutes(
+        ''.join(s['text'] for s in SEGMENTS),
+        decisions=decisions, actions=actions, insights=insights, use_model=False)
+    record('讨论要点附（说话人，时间）来源',
+           bool(body) and ('SPEAKER_' in body[0] and ':' in body[0]), str(body[:1]))
+    record('讨论要点不与决议/待办简单重复',
+           all('分两期' not in b for b in (body or [])) or len(body) <= 2,
+           str(body))
+
+
+def test_numeric_consistency():
+    print('\n[2] 数字/单位一致性校验')
+    from modules.text_analyzer import audit_numeric_consistency
+
+    source = '满意度看板需要7天，微信小程序接入需要10天，并发500时响应1.2秒，准确率92.3%。'
+    bad = audit_numeric_consistency('满意度看板预计7周内完成，微信小程序预计10周内完成。', source)
+    record('七天→七周 / 十天→十周 被拦住', bad['ok'] is False and '7周' in bad['missing'],
+           str(bad['missing']))
+    good = audit_numeric_consistency('看板需要7天，小程序需要10天，响应1.2秒，准确率92.3%。', source)
+    record('同义数字/单位（7天、7周）不误杀', good['ok'] is True, str(good['missing']))
+    # 中文数字与阿拉伯数字、百分比写法等价
+    source2 = '准确率达到百分之九十二点三，并发五百时响应一点二秒。'
+    good2 = audit_numeric_consistency('准确率92.3%，并发500时响应1.2秒。', source2)
+    record('中文数字/百分比与阿拉伯写法等价', good2['ok'] is True, str(good2['missing']))
+
+
+def test_structured_minutes_document():
+    print('\n[3] 纪要/概要渲染结构化待办与决议（含时间来源）')
+    from modules import minutes_writer
+
+    class FakeMeeting:
+        id = 901
+        title = '纪要结构测试会'
+        date = None
+        created_at = None
+        duration = 600
+        summary = '会议明确了分两期上线方案。'
+        keywords = json.dumps([{'word': '入库', 'frequency': 3}], ensure_ascii=False)
+        topics = json.dumps(['技术方案'], ensure_ascii=False)
+        sentiment = '{}'
+        action_items = json.dumps([{
+            'task': '输出可演示版本', 'owner': '王经理', 'owner_source': 'explicit',
+            'deadline': '周五', 'speaker': 'SPEAKER_02', 'time': 256,
+        }], ensure_ascii=False)
+        decisions = json.dumps([{
+            'text': '知识库自动入库分两期', 'speaker': 'SPEAKER_01', 'time': 212,
+        }], ensure_ascii=False)
+        total_score = None
+        score_level = ''
+        location = None
+        host = None
+        recorder = None
+        audio_path = None
+        documents_dir = None
+
+    root = tempfile.mkdtemp(prefix='minutes_quality_')
+    try:
+        stored = minutes_writer.write_documents(FakeMeeting(), [], root=root)
+        minutes = open(stored['minutes'], encoding='utf-8-sig').read()
+        summary = open(stored['summary'], encoding='utf-8-sig').read()
+        record('待办表包含任务/负责人/时间',
+               '输出可演示版本 | 王经理 | 周五' in minutes, minutes[:0])
+        record('决议带说话人和时间来源',
+               '知识库自动入库分两期' in minutes and 'SPEAKER_01，03:32' in minutes)
+        record('概要也显示结构化待办负责人/时间',
+               '输出可演示版本（王经理，周五）' in summary)
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_legacy_strings_still_work():
+    print('\n[4] 旧字符串条目兼容')
+    from modules.text_analyzer import distill_minutes
+
+    spoken = ('唉，李总你好，我是中国人寿的小王。现在之前王总啊给我推荐联系您啊，'
+              '他之前在我这边配置了那个全家医疗险和重疾险，觉得咱们这个方案还是比较实在的。'
+              '我也想跟您简单对接一下，给您做一份免费的家庭保单体检，给咱们保障啊。')
+    body = distill_minutes(spoken, use_model=False)
+    record('旧纯文本路径仍能归纳', bool(body) and len(body) >= 2, f'{len(body or [])} 条')
+    record('旧文本路径依旧保留「我方/对方」兼容行为',
+           any(('我方' in b or '对方' in b) for b in (body or [])))
+
+
+def main():
+    print('=' * 72)
+    print('会议纪要质量回归测试')
+    print('=' * 72)
+    test_unified_insights()
+    test_numeric_consistency()
+    test_structured_minutes_document()
+    test_legacy_strings_still_work()
+    passed = sum(1 for _, ok, _ in RESULTS if ok)
+    total = len(RESULTS)
+    print('\n' + '=' * 72)
+    print(f'汇总: {passed}/{total} 通过')
+    for name, ok, detail in RESULTS:
+        if not ok:
+            print(f'  FAIL: {name} — {detail}')
+    print('=' * 72)
+    return 0 if passed == total else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

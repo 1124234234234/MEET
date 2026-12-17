@@ -35,9 +35,9 @@ import re
 import time
 from datetime import datetime
 
-# 默认根目录：项目下的 records/
+# 默认根目录：项目下的 records/；测试/部署可用 RECORDS_ROOT 指向独立目录
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DEFAULT_ROOT = os.path.join(BASE_DIR, 'records')
+DEFAULT_ROOT = os.environ.get('RECORDS_ROOT') or os.path.join(BASE_DIR, 'records')
 
 # 文件名里不能出现的字符（Windows 限制）+ 控制字符
 _ILLEGAL = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
@@ -128,6 +128,40 @@ def format_clock(seconds):
     return f'{total // 60:02d}:{total % 60:02d}'
 
 
+def _item_text(item):
+    """兼容字符串条目与结构化条目（dict）。"""
+    if isinstance(item, dict):
+        return str(item.get('text') or item.get('task') or '').strip()
+    return str(item or '').strip()
+
+
+def _action_display(item):
+    """概要里的待办展示：任务 +（负责人，截止时间）。"""
+    if not isinstance(item, dict):
+        return str(item).strip()
+    task = str(item.get('task') or item.get('text') or '').strip().rstrip('。；;')
+    owner = str(item.get('owner') or '').strip()
+    deadline = str(item.get('deadline') or '').strip()
+    meta = '，'.join(part for part in (owner, deadline) if part)
+    return f'{task}（{meta}）' if meta else task
+
+
+def _decision_display(item):
+    """纪要/概要里的决议展示：结论 +（发言人，时间）。"""
+    if not isinstance(item, dict):
+        return str(item).strip()
+    text = str(item.get('text') or item.get('task') or '').strip()
+    speaker = str(item.get('speaker') or '').strip()
+    moment = ''
+    if item.get('time') is not None:
+        try:
+            moment = format_clock(item.get('time'))
+        except (TypeError, ValueError):
+            moment = ''
+    suffix = '，'.join(part for part in (speaker, moment) if part)
+    return f'{text}（{suffix}）' if suffix else text
+
+
 def meeting_directory(root, created_at, title, meeting_id):
     """会议文档目录：records/<年-月>/<日期_标题_id>/。"""
     moment = created_at if isinstance(created_at, datetime) else datetime.now()
@@ -158,8 +192,8 @@ def build_summary_document(meeting, transcriptions, compliance=None):
                 for k in _as_list(getattr(meeting, 'keywords', None))]
     topics = [str(t.get('topic') if isinstance(t, dict) else t)
               for t in _as_list(getattr(meeting, 'topics', None))]
-    actions = [str(a) for a in _as_list(getattr(meeting, 'action_items', None))]
-    decisions = [str(d) for d in _as_list(getattr(meeting, 'decisions', None))]
+    actions = _as_list(getattr(meeting, 'action_items', None))
+    decisions = _as_list(getattr(meeting, 'decisions', None))
     sentiment = _as_dict(getattr(meeting, 'sentiment', None))
 
     speakers = {}
@@ -205,14 +239,16 @@ def build_summary_document(meeting, transcriptions, compliance=None):
 
     lines.append('## 二、待办事项')
     if actions:
-        lines.extend(f'{index}. {item}' for index, item in enumerate(actions, 1))
+        lines.extend(f'{index}. {_action_display(item)}'
+                     for index, item in enumerate(actions, 1))
     else:
         lines.append('（本次会议未提取到明确的待办事项）')
     lines.append('')
 
     lines.append('## 三、决议结论')
     if decisions:
-        lines.extend(f'{index}. {item}' for index, item in enumerate(decisions, 1))
+        lines.extend(f'{index}. {_decision_display(item)}'
+                     for index, item in enumerate(decisions, 1))
     else:
         lines.append('（本次会议未提取到明确的决议结论）')
     lines.append('')
@@ -298,9 +334,20 @@ def _extract_deadline(item):
 
 
 def _action_table(actions):
-    """待办事项做成「事项 / 负责人 / 时间」表格（负责人与时间从文字里提，提不到留空）。"""
+    """待办事项做成「事项 / 负责人 / 时间」表格。
+
+    结构化条目（dict）直接使用抽取出的 owner/deadline；旧字符串条目仍走正则兜底。
+    """
     rows = [['事项', '负责人', '时间']]
     for item in actions:
+        if isinstance(item, dict):
+            text = str(item.get('task') or item.get('text') or '').strip().rstrip('。；')
+            if not text:
+                continue
+            owner = str(item.get('owner') or '').strip() or '—'
+            deadline = str(item.get('deadline') or '').strip() or '—'
+            rows.append([text, owner, deadline])
+            continue
         text = str(item).strip().rstrip('。；')
         if not _looks_like_action(text):
             continue
@@ -380,8 +427,8 @@ def build_minutes_document(meeting, transcriptions, compliance=None, body=None):
                   if isinstance(created, datetime) else datetime.now().strftime('%Y年%m月%d日'))
     duration = getattr(meeting, 'duration', 0) or 0
 
-    actions = [str(a) for a in _as_list(getattr(meeting, 'action_items', None))]
-    decisions = [str(d) for d in _as_list(getattr(meeting, 'decisions', None))]
+    actions = _as_list(getattr(meeting, 'action_items', None))
+    decisions = _as_list(getattr(meeting, 'decisions', None))
     topics = [str(t.get('topic') if isinstance(t, dict) else t)
               for t in _as_list(getattr(meeting, 'topics', None))]
     keywords = [str(k.get('word') if isinstance(k, dict) else k)
@@ -466,7 +513,8 @@ def build_minutes_document(meeting, transcriptions, compliance=None, body=None):
     lines.append('## 三、决议事项')
     if decisions:
         for index, item in enumerate(decisions, 1):
-            lines.append(f'{index}. {str(item).rstrip("。；")}。')
+            text = _decision_display(item).rstrip('。；;')
+            lines.append(f'{index}. {text}。')
     else:
         lines.append('本次会议未形成明确的决议事项。')
     lines.append('')
@@ -650,15 +698,17 @@ def schedule_refinement(meeting_id, delay=0.0):
                 if not segments:
                     return
 
-                from modules.text_analyzer import distill_minutes
+                from modules.text_analyzer import distill_minutes, extract_meeting_insights
 
                 keywords = _as_list(getattr(meeting, 'keywords', None))
+                insights = extract_meeting_insights(segments, keywords=keywords)
                 body = distill_minutes(
                     ''.join(segment.get('text') or '' for segment in segments),
-                    decisions=[str(item) for item in _as_list(meeting.decisions)],
-                    actions=[str(item) for item in _as_list(meeting.action_items)],
+                    decisions=_as_list(meeting.decisions),
+                    actions=_as_list(meeting.action_items),
                     keywords=keywords,
                     use_model=True,
+                    insights=insights,
                 )
                 if not body:
                     print(f'[纪要] 会议 {meeting_id} 后台改写没有结果，保留规则版')

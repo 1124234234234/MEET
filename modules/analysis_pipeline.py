@@ -71,6 +71,7 @@ def analyze_audio(
             extract_action_items,
             extract_decisions,
             extract_keywords,
+            extract_meeting_insights,
             generate_summary,
         )
         from modules.compliance_checker import calculate_compliance_score, get_score_level
@@ -175,6 +176,17 @@ def analyze_audio(
         topics = analyze_topic(full_text, language=language)
         _stage('主题分析', stage_started)
 
+        # 统一结构化：从同一条带说话人/时间的分句列表里一次抽出
+        # 决议、待办（含负责人/截止时间）与讨论要点，供摘要、纪要、入库共用。
+        _update(progress_callback, 70, '正在整理说话人与时间...')
+        stage_started = time.time()
+        try:
+            insights = extract_meeting_insights(segments, language=language)
+        except Exception as exc:
+            print(f'[分析流水线] 纪要结构化失败，退回旧抽取: {exc}')
+            insights = None
+        _stage('纪要结构化', stage_started)
+
         # 摘要这一步在 CPU 上要十几到几十秒（faster 的精度加载方式见
         # text_analyzer.QWEN_LOAD_DTYPE 的说明），进度里直接说清楚，
         # 免得用户以为卡住了。
@@ -182,13 +194,17 @@ def analyze_audio(
         stage_started = time.time()
         # 关键词与主题直接复用上面算好的结果（否则内部会再算一遍）
         summary = generate_summary(full_text, max_length=300, language=language,
-                                   keywords=keywords, topics=topics)
+                                   keywords=keywords, topics=topics, insights=insights)
         _stage('会议摘要', stage_started)
 
         _update(progress_callback, 80, '正在提取待办事项与决议...')
         stage_started = time.time()
-        action_items = extract_action_items(full_text, language=language)
-        decisions = extract_decisions(full_text, language=language)
+        if insights:
+            action_items = insights.get('actions') or []
+            decisions = insights.get('decisions') or []
+        else:
+            action_items = extract_action_items(full_text, language=language)
+            decisions = extract_decisions(full_text, language=language)
         _stage('待办与决议', stage_started)
 
         stage_started = time.time()
@@ -206,7 +222,7 @@ def analyze_audio(
                 full_text, language=language,
                 decisions=decisions, actions=action_items,
                 keywords=[kw.get('word') if isinstance(kw, dict) else kw for kw in (keywords or [])],
-                use_model=False,
+                use_model=False, insights=insights,
             )
         except Exception as exc:
             print(f'[分析流水线] 纪要正文归纳失败（不影响其它结果）: {exc}')

@@ -12,6 +12,17 @@ import html
 _escape_html = html.escape
 
 
+def _item_display(item):
+    """兼容旧字符串条目与新的结构化条目。"""
+    if isinstance(item, dict):
+        text = str(item.get('text') or item.get('task') or '').strip()
+        owner = str(item.get('owner') or '').strip()
+        deadline = str(item.get('deadline') or '').strip()
+        meta = '，'.join(part for part in (owner, deadline) if part)
+        return f'{text}（{meta}）' if meta else text
+    return str(item)
+
+
 def generate_compliance_trend_report(meetings_data):
     """
     生成合规趋势报表
@@ -167,12 +178,12 @@ def _generate_meeting_summary_html(data):
 
         <div class="section">
             <div class="section-title">决议结论</div>
-            {''.join([f'<div class="decision-item">{_escape_html(str(d))}</div>' for d in data.get('decisions', [])]) or '<p class="muted">本次会议未提取到决议结论</p>'}
+            {''.join([f'<div class="decision-item">{_escape_html(_item_display(d))}</div>' for d in data.get('decisions', [])]) or '<p class="muted">本次会议未提取到决议结论</p>'}
         </div>
 
         <div class="section">
             <div class="section-title">待办事项</div>
-            {''.join([f'<div class="action-item">{_escape_html(str(a))}</div>' for a in data.get('action_items', [])]) or '<p class="muted">本次会议未提取到待办事项</p>'}
+            {''.join([f'<div class="action-item">{_escape_html(_item_display(a))}</div>' for a in data.get('action_items', [])]) or '<p class="muted">本次会议未提取到待办事项</p>'}
         </div>
 
         <div class="section">

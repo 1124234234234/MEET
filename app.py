@@ -301,7 +301,8 @@ def _process_meeting_async(meeting_id, audio_path, enable_diarization, enable_co
         from modules.audio_preprocessor import preprocess_audio, get_audio_quality_report
         from modules.text_analyzer import (
             analyze_sentiment, analyze_topic, extract_action_items,
-            extract_decisions, extract_keywords, generate_summary,
+            extract_decisions, extract_keywords, extract_meeting_insights,
+            generate_summary,
         )
         from modules.compliance_checker import calculate_compliance_score, get_score_level
         from modules import asr_engine, speaker_diarization
@@ -410,15 +411,28 @@ def _process_meeting_async(meeting_id, audio_path, enable_diarization, enable_co
         update_progress(65, '正在分析主题...')
         topics = analyze_topic(full_text)
 
+        # 统一结构化：一次从带说话人/时间的分句里抽出决议、待办与讨论要点，
+        # 摘要、纪要、入库共用同一份结果。
+        update_progress(70, '正在整理说话人与时间...')
+        try:
+            insights = extract_meeting_insights(raw_segments)
+        except Exception as exc:
+            print(f'Meeting {meeting_id}: 纪要结构化失败，退回旧抽取: {exc}')
+            insights = None
+
         update_progress(75, '正在生成会议摘要（CPU 推理，约需 20~40 秒）...')
         # 关键词与主题直接复用上面算好的结果：摘要内部也要用它们，
         # 不传的话会再算一遍（主题分析要跑句向量模型，重复一次多花 1~3 秒）
         summary = generate_summary(full_text, max_length=300,
-                                   keywords=keywords, topics=topics)
+                                   keywords=keywords, topics=topics, insights=insights)
 
         update_progress(80, '正在提取待办事项与决议...')
-        action_items = extract_action_items(full_text)
-        decisions = extract_decisions(full_text)
+        if insights:
+            action_items = insights.get('actions') or []
+            decisions = insights.get('decisions') or []
+        else:
+            action_items = extract_action_items(full_text)
+            decisions = extract_decisions(full_text)
 
         sentiment = analyze_sentiment(full_text)
 
@@ -435,7 +449,7 @@ def _process_meeting_async(meeting_id, audio_path, enable_diarization, enable_co
                 actions=action_items,
                 keywords=[kw.get('word') if isinstance(kw, dict) else kw
                           for kw in (keywords or [])],
-                use_model=False,
+                use_model=False, insights=insights,
             )
         except Exception as exc:
             print(f'Meeting {meeting_id}: 纪要正文归纳失败（不影响其它结果）: {exc}')
@@ -1045,8 +1059,8 @@ def test_analyze():
 def test_summary():
     """文本摘要自测接口。"""
     from modules.text_analyzer import (
-        analyze_sentiment, analyze_topic, extract_action_items,
-        extract_decisions, extract_keywords, generate_summary,
+        analyze_sentiment, analyze_topic, extract_meeting_insights,
+        extract_keywords, generate_summary,
     )
 
     data = request.get_json(silent=True)
@@ -1057,15 +1071,18 @@ def test_summary():
     if not text:
         return jsonify({'code': 400, 'message': '请提供待分析文本'}), 400
 
+    insights = extract_meeting_insights([{
+        'speaker': 'SPEAKER_00', 'start_time': 0, 'end_time': 0, 'text': text,
+    }])
     return jsonify({
         'code': 200,
         'data': {
-            'summary': generate_summary(text, max_length=300),
+            'summary': generate_summary(text, max_length=300, insights=insights),
             'keywords': extract_keywords(text),
             'topics': analyze_topic(text),
             'sentiment': analyze_sentiment(text),
-            'action_items': extract_action_items(text),
-            'decisions': extract_decisions(text),
+            'action_items': insights.get('actions') or [],
+            'decisions': insights.get('decisions') or [],
         }
     })
 
@@ -1074,8 +1091,8 @@ def test_summary():
 def get_meeting_summary_report(meeting_id):
     from modules.report_generator import generate_report_html
     from modules.text_analyzer import (
-        analyze_sentiment, analyze_topic, extract_action_items,
-        extract_decisions, extract_keywords, generate_summary,
+        analyze_sentiment, analyze_topic, extract_meeting_insights,
+        extract_keywords, generate_summary,
     )
 
     meeting = Meeting.query.get_or_404(meeting_id)
@@ -1084,6 +1101,14 @@ def get_meeting_summary_report(meeting_id):
 
     segments = [t.to_dict() for t in transcriptions]
     full_text = ' '.join(t.text for t in transcriptions)
+    insights = extract_meeting_insights(segments)
+    keywords = json.loads(meeting.keywords) if meeting.keywords else (
+        extract_keywords(full_text, top_n=10) if full_text else [])
+    topics = json.loads(meeting.topics) if meeting.topics else (
+        analyze_topic(full_text) if full_text else [])
+    summary = meeting.summary or (
+        generate_summary(full_text, max_length=300, keywords=keywords, topics=topics,
+                         insights=insights) if full_text else '')
 
     meeting_data = {
         'meeting_id': meeting.id,
@@ -1094,17 +1119,15 @@ def get_meeting_summary_report(meeting_id):
         'distribution': analyze_participation_distribution(segments),
         'transcriptions': segments,
         # 优先使用分析时已落库的结果；老记录没有这些字段时再现场计算
-        'keywords': extract_keywords(full_text, top_n=10) if full_text and not meeting.keywords else (
-            json.loads(meeting.keywords) if meeting.keywords else []),
-        'topics': json.loads(meeting.topics) if meeting.topics else (
-            analyze_topic(full_text) if full_text else []),
-        'summary': meeting.summary or (generate_summary(full_text, max_length=300) if full_text else ''),
+        'keywords': keywords,
+        'topics': topics,
+        'summary': summary,
         'sentiment': json.loads(meeting.sentiment) if meeting.sentiment else (
             analyze_sentiment(full_text) if full_text else {}),
         'action_items': json.loads(meeting.action_items) if meeting.action_items else (
-            extract_action_items(full_text) if full_text else []),
+            insights.get('actions') or []),
         'decisions': json.loads(meeting.decisions) if meeting.decisions else (
-            extract_decisions(full_text) if full_text else []),
+            insights.get('decisions') or []),
     }
 
     if compliance_report:
@@ -1160,7 +1183,7 @@ def _meeting_documents(meeting_id, regenerate=False, distill=False):
                 decisions=json.loads(meeting.decisions) if meeting.decisions else [],
                 actions=json.loads(meeting.action_items) if meeting.action_items else [],
                 keywords=json.loads(meeting.keywords) if meeting.keywords else [],
-                use_model=distill or None,
+                use_model=distill or None, segments=segments,
             )
             if body:
                 meeting.minutes_body = json.dumps(body, ensure_ascii=False)

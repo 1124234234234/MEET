@@ -260,6 +260,7 @@ python export_documents.py              # 所有有转写内容的会议（纪�
 python export_documents.py 93 94        # 指定会议
 python export_documents.py --month 2026-10
 python export_documents.py --distill    # 连大模型改写一起跑（每场 15~60 秒）
+python reanalyze_minutes.py --fix-summaries  # 按新结构回填历史会议的待办/决议/要点与数字错误摘要
 ```
 
 > 存储位置：默认在**项目目录下的 `records/`**（即 `D:\games\新建文件夹 (7)\voice-reco\records`），
@@ -364,18 +365,34 @@ voice-reco/
     └── whisper_utils.py          Whisper 转写封装与繁简转换（OpenCC 修正繁体输出）
 ```
 
-### 待办事项与决议结论
+### 统一纪要结构（说话人 / 时间 / 证据）
 
-- **待办事项**：`modules/text_analyzer.py` 的 `extract_action_items()`，识别
-  「需要 / 必须 / 应该 / 要求」「负责 / 跟进 / 落实 / 执行」
-  「计划 / 预计 / 安排」「下周 / 下月 / 近期」等模式引导的句子。
-- **决议结论**：`extract_decisions()`，识别带主语的结论性表态（「会议决定 / 一致同意 /
-  表决通过 / 审议通过」等），并过滤疑问句、未定表述（「再决定 / 待定」）。
-  注意「通过」在中文里多数是「经由」之意（「通过他我了解到…」），
-  所以只有带主语或「表决通过 / 审议通过」这类无歧义形式才算决议。
+当前主链路是 `extract_meeting_insights(segments)`（`modules/text_analyzer.py`）：
 
-两者都会随会议一起存入数据库（`Meeting.action_items` / `Meeting.decisions`），
-在会议详情页与报表中展示，对应需求中的「自动提取待办事项和决议结论」。
+- 输入是带 `speaker / start_time / end_time` 的识别分句，先合并被 ASR 切开的句子；
+- 一次抽出 **决议 / 待办 / 讨论要点**，每条带说话人、时间与原句证据：
+  - 待办 `{task, owner, owner_source, deadline, speaker, time, evidence}`；
+  - 决议 `{text, speaker, time, evidence}`；
+  - 要点 `{text, speaker, time, evidence}`。
+- 负责人优先取显式人名（「由王经理负责」），否则取第一人称说话人（「我来协调」→
+  `SPEAKER_xx`）；截止时间支持「周五 / 下周三 / 两周内 / 11月30日前」等；
+- 摘要（`generate_summary`）接收同一份 `insights` 作为结构化依据；大模型生成后过
+  **数字/单位一致性校验**（例如原文「七天」、模型写成「七周」会被退回抽取式摘要）；
+- 讨论要点末尾附 `（SPEAKER_xx，mm:ss）` 来源，方便回查原话；
+- `Meeting.action_items` / `Meeting.decisions` 保存结构化 JSON；**旧的字符串条目仍兼容**，
+  前端、概要、报表、Word/PDF 导出都能渲染。
+
+旧的 `extract_action_items()` / `extract_decisions()` 保留为纯文本兼容接口。
+对应需求「自动提取待办事项和决议结论」。
+
+历史会议可一键回填（不改转写、不加载语音模型）：
+
+```bash
+python reanalyze_minutes.py --fix-summaries   # 重抽待办/决议/要点并刷新文档
+python reanalyze_minutes.py --dry-run         # 先看会变多少，不写库
+```
+
+`--fix-summaries` 只在旧摘要的数字/单位与转写不一致时，用同一份结构化结果重建抽取式摘要。
 
 ### 摘要生成的两道防线
 
@@ -406,9 +423,10 @@ voice-reco/
 ## 八、测试
 
 ```bash
-python tests/run_all_tests.py                  # 全部测试（7 个文件，约 10 分钟）
+python tests/run_all_tests.py                  # 全部测试（10 个文件，约 15 分钟）
 python tests/run_all_tests.py --with-text-models  # 连大模型摘要一起测（更吃内存）
 python tests/run_all_tests.py --quick          # 只跑语音链路与实时转写
+python tests/test_minutes_quality.py           # 纪要结构/待办/决议/数字校验（不加载模型）
 python tests/test_voice_pipeline.py            # 语音链路量化评测（含 CER / 混淆率）
 python tests/test_voice_pipeline.py --quick     # 跳过需要加载模型的重型用例
 python tests/test_realtime_accuracy.py         # 实时链路 CER（按浏览器分块回放音频）
