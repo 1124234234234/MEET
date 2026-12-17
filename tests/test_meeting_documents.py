@@ -95,13 +95,13 @@ def test_distilled_body_in_minutes():
     record('人称替换没有叠字（我方方/本方）', '我方方' not in joined and '本方' not in joined)
     record('寒暄被剔除（不含「李总你好」）', '你好' not in joined)
 
-    # 2) 要点写进纪要：二、讨论要点用编号条目，不再罗列逐字发言
+    # 2) 要点写进纪要附录：按条编号，不再罗列逐字发言
     root = tempfile.mkdtemp(prefix='records_test_')
     try:
         meeting = FakeMeeting(id=31)
         stored = minutes_writer.write_documents(meeting, SEGMENTS, body=body, root=root)
         minutes = open(stored['minutes'], encoding='utf-8-sig').read()
-        discussion = minutes.split('## 二、讨论要点')[1].split('## 三、')[0]
+        discussion = minutes.split('## 附：讨论要点')[1]
         record('纪要正文采用归纳要点', bool(body) and body[0] in discussion)
         record('要点在纪要里按条编号', '1. ' in discussion)
         record('纪要正文不再照抄逐字发言（无（一）SPEAKER_00 段落）',
@@ -205,7 +205,7 @@ def test_basic_generation():
         record('会议记录概要.md 已生成', os.path.exists(stored['summary']))
         record('会议记录全文.md 已生成', os.path.exists(stored['transcript']))
 
-        # 版式参考飞书妙记：标题 + 会议信息表格 + 摘要 + 讨论要点 + 决议 + 待办表格 + 合规 + 落款
+        # 正式纪要：信息表 + 摘要 + 会议决定 + 会议要求；讨论要点/合规作为附录
         required = [
             '# 合规培训会议 · 会议纪要',
             '| 会议时间 |',
@@ -215,21 +215,21 @@ def test_basic_generation():
             '| 记 录 人 | 李四 |',
             '| 会议议题 |',
             '## 一、会议摘要',
-            '## 二、讨论要点',
-            '## 三、决议事项',
-            '## 四、待办事项',
-            '## 五、合规与风险提示',
-            '| 事项 | 负责人 | 时间 |',
+            '## 二、会议决定',
+            '## 三、会议要求',
+            '| 事项 | 负责人 | 截止时间 |',
+            '## 附：讨论要点',
+            '## 附：合规检查结果',
             '记录整理：',
             '成文日期：2026年10月12日',
         ]
         missing = [item for item in required if item not in minutes]
-        record('纪要版式齐全（信息表/摘要/讨论要点/决议/待办表/合规/落款）', not missing,
+        record('纪要版式齐全（信息表/摘要/会议决定/会议要求/附录/落款）', not missing,
                f'缺少 {missing}' if missing else f'{len(required)} 项齐全')
 
         record('纪要不含逐字全文（全文另存）',
                '[00:00] SPEAKER_00：' not in minutes)
-        discussion = minutes.split('## 二、讨论要点')[1].split('## 三、')[0]
+        discussion = minutes.split('## 附：讨论要点')[1]
         record('讨论要点按条编号、不复述逐字发言',
                '1. 召开第四季度产品销售合规会议' in discussion
                and '各位同事，今天召开产品销售合规会议' not in discussion)

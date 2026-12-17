@@ -159,10 +159,12 @@ def test_structured_minutes_document():
         stored = minutes_writer.write_documents(FakeMeeting(), [], root=root)
         minutes = open(stored['minutes'], encoding='utf-8-sig').read()
         summary = open(stored['summary'], encoding='utf-8-sig').read()
-        record('待办表包含任务/负责人/时间',
+        record('待办表包含任务/负责人/截止时间',
                '输出可演示版本 | 王经理 | 周五' in minutes, minutes[:0])
-        record('决议带说话人和时间来源',
-               '知识库自动入库分两期' in minutes and 'SPEAKER_01，03:32' in minutes)
+        record('决议以正式“会议决定”章节呈现',
+               '## 二、会议决定' in minutes and '知识库自动入库分两期' in minutes)
+        record('决议正文不显示说话人/时间来源',
+               'SPEAKER_01' not in minutes and '03:32' not in minutes)
         record('概要也显示结构化待办负责人/时间',
                '输出可演示版本（王经理，周五）' in summary)
     finally:
@@ -247,8 +249,11 @@ def test_internal_training_stays_meeting():
         minutes = open(stored['minutes'], encoding='utf-8-sig').read()
         record('“各位同事/今天我们来讨论”仍用会议纪要模板',
                '# 测试会议 · 会议纪要' in minutes and '# 客户沟通纪要' not in minutes)
-        record('正式会议仍保留讨论要点/决议/合规章节',
-               '## 二、讨论要点' in minutes and '## 五、合规与风险提示' in minutes)
+        record('正式会议使用“摘要/会议决定/会议要求”正文',
+               '## 一、会议摘要' in minutes and '## 二、会议决定' in minutes
+               and '## 三、会议要求' in minutes)
+        record('讨论要点与合规检查结果放在附录',
+               '## 附：讨论要点' in minutes and '## 附：合规检查结果' in minutes)
     finally:
         shutil.rmtree(root, ignore_errors=True)
 

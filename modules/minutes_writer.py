@@ -162,6 +162,60 @@ def _decision_display(item):
     return f'{text}（{suffix}）' if suffix else text
 
 
+def _display_speaker(name):
+    """SPEAKER_00 → 发言人1；真实姓名保持不变。"""
+    name = str(name or '').strip()
+    match = re.fullmatch(r'SPEAKER_(\d+)', name)
+    if match:
+        return f'发言人{int(match.group(1)) + 1}'
+    return name
+
+
+def _decision_sentence(item):
+    """正式纪要“会议决定”里的单条：去掉原句可能带的引导语和结尾标点。"""
+    text = _item_text(item).strip().rstrip('。；;')
+    text = re.sub(r'^(?:会议决定|会议认为|会议要求|决议决定|经会议研究)[，,：:\s]*', '', text)
+    return text.strip()
+
+
+def _compliance_lines(compliance):
+    """合规检查结果正文（供纪要附录取用；客户沟通纪要默认不放）。"""
+    lines = []
+    if compliance:
+        lines.append(f'合规得分 **{float(compliance.get("total_score", 0)):.1f} 分**'
+                     f'{("（" + compliance.get("score_level", "") + "）") if compliance.get("score_level") else ""}。')
+        components = compliance.get('components') or compliance.get('detailed_scores') or {}
+        if components:
+            detail = '、'.join(f'{key} {float(value):.1f}' for key, value in components.items())
+            lines.append('')
+            lines.append(f'- 分项得分：{detail}')
+        risks = compliance.get('risk_keywords') or []
+        markers = compliance.get('risk_time_markers') or []
+        if risks:
+            lines.append('- 风险表述：')
+            if markers:
+                for marker in markers[:10]:
+                    if isinstance(marker, dict):
+                        lines.append(f'  - [{format_clock(marker.get("start_time"))}] '
+                                     f'{marker.get("keyword", "")}：{marker.get("text", "")}')
+                    else:
+                        lines.append(f'  - {marker}')
+            else:
+                lines.append(f'  - {"、".join(str(r) for r in risks[:10])}')
+        else:
+            lines.append('- 未发现风险表述。')
+        missing = compliance.get('missing_points') or []
+        if missing:
+            lines.append(f'- 未覆盖的必传要点：{"、".join(str(m) for m in missing[:10])}')
+        suggestions = compliance.get('suggestions') or []
+        if suggestions:
+            lines.append('- 改进建议：')
+            lines.extend(f'  - {str(s)}' for s in suggestions[:5])
+    else:
+        lines.append('本次会议未执行合规比对。')
+    return lines
+
+
 def meeting_directory(root, created_at, title, meeting_id):
     """会议文档目录：records/<年-月>/<日期_标题_id>/。"""
     moment = created_at if isinstance(created_at, datetime) else datetime.now()
@@ -338,20 +392,21 @@ def _action_table(actions):
 
     结构化条目（dict）直接使用抽取出的 owner/deadline；旧字符串条目仍走正则兜底。
     """
-    rows = [['事项', '负责人', '时间']]
+    rows = [['事项', '负责人', '截止时间']]
     for item in actions:
         if isinstance(item, dict):
             text = str(item.get('task') or item.get('text') or '').strip().rstrip('。；')
             if not text:
                 continue
-            owner = str(item.get('owner') or '').strip() or '—'
+            owner = _display_speaker(item.get('owner')) or '—'
             deadline = str(item.get('deadline') or '').strip() or '—'
             rows.append([text, owner, deadline])
             continue
         text = str(item).strip().rstrip('。；')
         if not _looks_like_action(text):
             continue
-        rows.append([text, _extract_owner(text) or '—', _extract_deadline(text) or '—'])
+        rows.append([text, _display_speaker(_extract_owner(text)) or '—',
+                     _extract_deadline(text) or '—'])
     return rows if len(rows) > 1 else None
 
 
@@ -492,7 +547,7 @@ def build_minutes_document(meeting, transcriptions, compliance=None, body=None):
         info['count'] += 1
         info['chars'] += len(seg.get('text') or '')
     total_chars = max(1, sum(v['chars'] for v in speakers.values()))
-    speaker_parts = [f'{name}（{info["count"]} 句，'
+    speaker_parts = [f'{_display_speaker(name)}（{info["count"]} 句，'
                      f'{info["chars"] / total_chars * 100:.0f}%）'
                      for name, info in sorted(speakers.items())]
 
@@ -575,15 +630,51 @@ def build_minutes_document(meeting, transcriptions, compliance=None, body=None):
     summary_text = (getattr(meeting, 'summary', '') or '').strip()
     if not summary_text:
         summary_text = ('未识别到有效语音内容，无法生成会议摘要。'
-                        if not transcriptions else '（摘要暂未生成，可查看讨论要点与会议记录全文）')
+                        if not transcriptions else '（摘要暂未生成，可查看附录讨论要点与会议记录全文）')
     lines.append('## 一、会议摘要')
     lines.append(summary_text)
     lines.append('')
 
-    # ---- 二、讨论要点（飞书妙记式短条目）----
+    # ---- 二、会议决定 ----
+    lines.append('## 二、会议决定')
+    if decisions:
+        for index, item in enumerate(decisions, 1):
+            text = _decision_sentence(item)
+            if text:
+                lines.append(f'{index}. {text}。')
+    else:
+        lines.append('本次会议未形成明确决定。')
+    lines.append('')
+
+    # ---- 三、会议要求（表格）----
+    lines.append('## 三、会议要求')
+    table = _action_table(actions) if actions else None
+    if table:
+        for index, row in enumerate(table):
+            lines.append('| ' + ' | '.join(row) + ' |')
+            if index == 0:
+                lines.append('| --- | --- | --- |')
+    else:
+        lines.append('本次会议未提出明确要求。')
+    lines.append('')
+
+    # ---- 落款 ----
+    lines.append('---')
+    lines.append('')
+    lines.append(f'记录整理：{_RECORDER_FALLBACK}')
+    lines.append(f'成文日期：{stamp_date}')
+    if keywords:
+        lines.append(f'关键词：{"、".join(keywords[:12])}')
+    lines.append('')
+    lines.append('> 本纪要由会议室智能合规分析系统依据录音自动整理生成，'
+                 '议定事项与人员姓名请以会议实际表决结果为准；逐字发言见同目录《会议记录全文》，'
+                 '详细讨论要点和合规检查结果见文末附录。')
+
+    # ---- 附录：讨论要点（逐句整理，不进入正文）----
+    lines.append('')
+    lines.append('## 附：讨论要点（系统整理，供核对）')
     empty_note = ('本次会议未识别到有效语音内容。' if not transcriptions
                   else '本次会议没有可用的转写内容。')
-    lines.append('## 二、讨论要点')
     if body:
         bullets = []
         for item in body:
@@ -614,74 +705,9 @@ def build_minutes_document(meeting, transcriptions, compliance=None, body=None):
             lines.append(empty_note)
     lines.append('')
 
-    # ---- 三、决议事项 ----
-    lines.append('## 三、决议事项')
-    if decisions:
-        for index, item in enumerate(decisions, 1):
-            text = _decision_display(item).rstrip('。；;')
-            lines.append(f'{index}. {text}。')
-    else:
-        lines.append('本次会议未形成明确的决议事项。')
-    lines.append('')
-
-    # ---- 四、待办事项（表格）----
-    lines.append('## 四、待办事项')
-    table = _action_table(actions) if actions else None
-    if table:
-        for index, row in enumerate(table):
-            lines.append('| ' + ' | '.join(row) + ' |')
-            if index == 0:
-                lines.append('| --- | --- | --- |')
-    else:
-        lines.append('本次会议未提出明确的待办事项。')
-    lines.append('')
-
-    # ---- 五、合规与风险提示 ----
-    lines.append('## 五、合规与风险提示')
-    if compliance:
-        lines.append(f'合规得分 **{float(compliance.get("total_score", 0)):.1f} 分**'
-                     f'{("（" + compliance.get("score_level", "") + "）") if compliance.get("score_level") else ""}。')
-        components = compliance.get('components') or compliance.get('detailed_scores') or {}
-        if components:
-            detail = '、'.join(f'{key} {float(value):.1f}' for key, value in components.items())
-            lines.append('')
-            lines.append(f'- 分项得分：{detail}')
-        risks = compliance.get('risk_keywords') or []
-        markers = compliance.get('risk_time_markers') or []
-        if risks:
-            lines.append('- 风险表述：')
-            if markers:
-                for marker in markers[:10]:
-                    if isinstance(marker, dict):
-                        lines.append(f'  - [{format_clock(marker.get("start_time"))}] '
-                                     f'{marker.get("keyword", "")}：{marker.get("text", "")}')
-                    else:
-                        lines.append(f'  - {marker}')
-            else:
-                lines.append(f'  - {"、".join(str(r) for r in risks[:10])}')
-        else:
-            lines.append('- 未发现风险表述。')
-        missing = compliance.get('missing_points') or []
-        if missing:
-            lines.append(f'- 未覆盖的必传要点：{"、".join(str(m) for m in missing[:10])}')
-        suggestions = compliance.get('suggestions') or []
-        if suggestions:
-            lines.append('- 改进建议：')
-            lines.extend(f'  - {str(s)}' for s in suggestions[:5])
-    else:
-        lines.append('本次会议未执行合规比对。')
-    lines.append('')
-
-    # ---- 落款 ----
-    lines.append('---')
-    lines.append('')
-    lines.append(f'记录整理：{_RECORDER_FALLBACK}')
-    lines.append(f'成文日期：{stamp_date}')
-    if keywords:
-        lines.append(f'关键词：{"、".join(keywords[:12])}')
-    lines.append('')
-    lines.append('> 本纪要由会议室智能合规分析系统依据录音自动整理生成，'
-                 '议定事项与人员姓名请以会议实际表决结果为准；逐字发言见同目录《会议记录全文》。')
+    # ---- 附录：合规检查结果 ----
+    lines.append('## 附：合规检查结果（系统自动分析）')
+    lines.extend(_compliance_lines(compliance))
     return '\n'.join(lines) + '\n'
 
 
