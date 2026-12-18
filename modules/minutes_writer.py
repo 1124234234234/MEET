@@ -140,7 +140,7 @@ def _action_display(item):
     if not isinstance(item, dict):
         return str(item).strip()
     task = str(item.get('task') or item.get('text') or '').strip().rstrip('。；;')
-    owner = str(item.get('owner') or '').strip()
+    owner = _display_speaker(item.get('owner'))
     deadline = str(item.get('deadline') or '').strip()
     meta = '，'.join(part for part in (owner, deadline) if part)
     return f'{task}（{meta}）' if meta else task
@@ -151,7 +151,7 @@ def _decision_display(item):
     if not isinstance(item, dict):
         return str(item).strip()
     text = str(item.get('text') or item.get('task') or '').strip()
-    speaker = str(item.get('speaker') or '').strip()
+    speaker = _display_speaker(item.get('speaker'))
     moment = ''
     if item.get('time') is not None:
         try:
@@ -235,6 +235,26 @@ def _write(path, content):
 # ------------------------------------------------------------------ 概要
 
 
+def _brief_summary(text, max_sentences=2, max_chars=180):
+    """概要用的速览摘要：只保留前 1~2 句，完整摘要仍留给《会议纪要》。"""
+    text = (text or '').strip()
+    if not text:
+        return ''
+    sentences = [s.strip() for s in re.findall(r'[^。！？!?]+[。！？!?]?', text) if s.strip()]
+    if not sentences:
+        return text[:max_chars].rstrip('，,；; ') + ('…' if len(text) > max_chars else '')
+    picked = []
+    used = 0
+    for sentence in sentences[:max_sentences]:
+        if len(sentence) > max_chars:
+            sentence = sentence[:max_chars].rstrip('，,；; ') + '…'
+        if picked and used + len(sentence) > max_chars:
+            break
+        picked.append(sentence)
+        used += len(sentence)
+    return ''.join(picked)
+
+
 def build_summary_document(meeting, transcriptions, compliance=None):
     """会议记录概要：一页速览。"""
     title = getattr(meeting, 'title', '') or '未命名会议'
@@ -254,7 +274,8 @@ def build_summary_document(meeting, transcriptions, compliance=None):
     for seg in transcriptions or []:
         speaker = seg.get('speaker') or 'SPEAKER_00'
         speakers[speaker] = speakers.get(speaker, 0) + 1
-    speaker_text = '、'.join(f'{name}（{count} 句）' for name, count in sorted(speakers.items()))
+    speaker_text = '、'.join(f'{_display_speaker(name)}（{count} 句）'
+                            for name, count in sorted(speakers.items()))
     char_count = sum(len(seg.get('text') or '') for seg in transcriptions or [])
 
     score = getattr(meeting, 'total_score', None)
@@ -283,11 +304,13 @@ def build_summary_document(meeting, transcriptions, compliance=None):
     lines.append(f'| 决议结论 | {len(decisions)} 条 |')
     lines.append('')
 
-    lines.append('## 一、内容摘要')
+    lines.append('## 一、内容摘要（速览）')
     summary_text = (getattr(meeting, 'summary', '') or '').strip()
     if not summary_text:
         summary_text = ('未识别到有效语音内容，无法生成摘要。'
                         if not transcriptions else '（暂无摘要）')
+    else:
+        summary_text = _brief_summary(summary_text)
     lines.append(summary_text)
     lines.append('')
 

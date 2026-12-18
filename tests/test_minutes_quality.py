@@ -135,7 +135,7 @@ def test_structured_minutes_document():
         date = None
         created_at = None
         duration = 600
-        summary = '会议明确了分两期上线方案。'
+        summary = '会议明确了分两期上线方案。第二句说明交付安排。第三句是详细细节。'
         keywords = json.dumps([{'word': '入库', 'frequency': 3}], ensure_ascii=False)
         topics = json.dumps(['技术方案'], ensure_ascii=False)
         sentiment = '{}'
@@ -167,6 +167,12 @@ def test_structured_minutes_document():
                'SPEAKER_01' not in minutes and '03:32' not in minutes)
         record('概要也显示结构化待办负责人/时间',
                '输出可演示版本（王经理，周五）' in summary)
+        record('概要的发言人也显示为发言人N',
+               'SPEAKER_' not in summary and '发言人2' in summary)
+        record('纪要保留完整摘要',
+               '第三句是详细细节' in minutes)
+        record('概要只保留前两句速览摘要',
+               '第二句说明交付安排' in summary and '第三句是详细细节' not in summary)
     finally:
         shutil.rmtree(root, ignore_errors=True)
 
