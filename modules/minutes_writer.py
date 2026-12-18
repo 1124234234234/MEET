@@ -328,8 +328,10 @@ def build_summary_document(meeting, transcriptions, compliance=None):
 
     lines.append('')
     lines.append('---')
-    lines.append(f'*本文件由会议室智能合规分析系统自动生成于 {datetime.now().strftime("%Y-%m-%d %H:%M")}，'
-                 f'与《会议纪要》《会议记录全文》同目录存放。*')
+    lines.append(f'*本页为会议记录概览（速览）；完整纪要与培训/会议要点见同目录《会议纪要》，'
+                 f'逐字发言见《会议记录全文》。*')
+    lines.append('')
+    lines.append(f'*本文件由会议室智能合规分析系统自动生成于 {datetime.now().strftime("%Y-%m-%d %H:%M")}。*')
     return '\n'.join(lines) + '\n'
 
 
@@ -503,14 +505,58 @@ def _meeting_kind(speakers, duration, topics, text='', decisions=None, actions=N
     return 'meeting'
 
 
+_TRAINING_TOPICS = {'培训学习', '培训'}
+_REQUIREMENT_MARKERS = ('必须', '不得', '禁止', '严禁', '务必', '应当', '应该', '不能', '确保')
+_REQUIREMENT_SOURCE_SUFFIX = re.compile(
+    r'\s*（SPEAKER_\d+[，,]\s*\d{1,2}:\d{2}）\s*$')
+
+
+def _is_training_meeting(topics, text):
+    """培训/合规培训会议：正文用“培训要求”而不是硬造待办。"""
+    names = {str(t).strip() for t in (topics or []) if str(t).strip()}
+    if names & _TRAINING_TOPICS:
+        return True
+    text = text or ''
+    return '培训' in text and any(key in text for key in ('合规', '销售', '产品', '风险'))
+
+
+def _training_requirements(body):
+    """从讨论要点里挑出“必须/不得/禁止/务必…”这类培训要求（不当作待办）。"""
+    requirements = []
+    for item in body or []:
+        text = _REQUIREMENT_SOURCE_SUFFIX.sub('', str(item).strip()).strip()
+        text = re.sub(r'^\d+[.、)]\s*', '', text)
+        for lead in ('会议听取了', '会议认为', '会议指出', '会议强调',
+                     '会议明确', '会议讨论了'):
+            if text.startswith(lead):
+                text = text[len(lead):].lstrip('，,：: ')
+                break
+        text = text.strip().strip('。；; ')
+        if not text or '？' in text or '?' in text:
+            continue
+        if not any(marker in text for marker in _REQUIREMENT_MARKERS):
+            continue
+        # 混在长句里的表态、枚举拼接和错误销售话术，不能当作培训要求。
+        if re.search(r'(?:感谢|欢迎|非常重视|高度重视|希望|我觉得|我认为|我方觉得|我方认为|'
+                     r'绝对安全|放心推荐|第二|第三|第四|另外|还有|对了|谢谢|大家好)', text):
+            continue
+        if any(text == old or text in old or old in text for old in requirements):
+            continue
+        requirements.append(text)
+        if len(requirements) >= 8:
+            break
+    return requirements
+
+
 def build_minutes_document(meeting, transcriptions, compliance=None, body=None):
     """
     生成会议纪要或客户沟通纪要（按会议形态自动选择版式）。
 
     正式会议（会议纪要）：
-      标题 + 会议信息 + 摘要 + 讨论要点 + 决议 + 待办 + 合规 + 落款。
-      版式参考飞书妙记：先给一段摘要，再把「讨论要点」做成短条目，
-      决议与待办单独成节，待办用表格（事项 / 负责人 / 时间）。
+      标题 + 会议信息 + 摘要 +（有内容时）培训要求/会议决定/会议要求 + 落款
+      + 附录（讨论要点 / 合规检查）。没有决议/要求时不保留空章节；
+      培训/合规类且没有明确决议待办的会议，从要点中提取“培训要求”，
+      不再把规则性内容硬塞进待办。
 
     短通话/客户沟通（客户沟通纪要）：
       单人且时长较短，或主题为客户沟通/销售/理赔且参与人少时，用摘要作为
@@ -633,8 +679,18 @@ def build_minutes_document(meeting, transcriptions, compliance=None, body=None):
     lines.append(summary_text)
     lines.append('')
 
-    # ---- 正文只放有内容的章节：没有决议/要求就不保留空章节 ----
+    # ---- 正文只放有内容的章节：培训会先给结构化的“培训要求”，不硬造待办 ----
+    training_requirements = []
+    if not decisions and not actions and _is_training_meeting(topics, transcript_text):
+        training_requirements = _training_requirements(body)
     section_no = 2
+    if training_requirements:
+        lines.append(f'## {_CN_NUMBERS[section_no - 1]}、培训要求')
+        for index, text in enumerate(training_requirements, 1):
+            lines.append(f'{index}. {text}。')
+        lines.append('')
+        section_no += 1
+
     if decisions:
         lines.append(f'## {_CN_NUMBERS[section_no - 1]}、会议决定')
         for index, item in enumerate(decisions, 1):

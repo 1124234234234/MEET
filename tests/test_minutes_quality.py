@@ -262,6 +262,62 @@ def test_internal_training_stays_meeting():
         shutil.rmtree(root, ignore_errors=True)
 
 
+def test_training_requirements_section():
+    print('\n[3e] 培训会议增加“培训要求”，不把要求当待办')
+    from modules import minutes_writer
+
+    class TrainingMeeting:
+        id = 904
+        title = '合规培训'
+        date = None
+        created_at = None
+        duration = 600
+        summary = '本次培训围绕合规销售要求展开，强调风险测评和统一宣传。'
+        keywords = json.dumps([], ensure_ascii=False)
+        topics = json.dumps(['培训学习', '合规审查'], ensure_ascii=False)
+        sentiment = '{}'
+        action_items = '[]'
+        decisions = '[]'
+        total_score = 90.0
+        score_level = '优秀'
+        location = None
+        host = None
+        recorder = None
+        audio_path = None
+        documents_dir = None
+
+    segments = [{'speaker': 'SPEAKER_00',
+                 'text': '今天的合规培训强调风险测评和统一宣传要求，所有销售人员必须遵守。',
+                 'start_time': 0.0, 'end_time': 10.0}]
+    body = [
+        '合规确实是第1位的，我方必须严格遵守各项规定（SPEAKER_00，00:05）',
+        '我方非常重视这次培训，希望能够更好地理解合规要求（SPEAKER_00，00:10）',
+        '根据监管要求，我方必须在销售前对客户进行风险测评（SPEAKER_00，00:15）',
+        '最后，请大家务必遵守公司的合规要求，确保每一笔销售都合规合法（SPEAKER_00，00:20）',
+        '绝对安全，大家可以放心推荐给客户，必须提醒客户（SPEAKER_00，00:30）',
+        '第一，必须如实告知客户投资风险第二，不得使用任何误导性表述（SPEAKER_00，00:35）',
+    ]
+    root = tempfile.mkdtemp(prefix='minutes_training_requirements_')
+    try:
+        stored = minutes_writer.write_documents(TrainingMeeting(), segments, body=body, root=root)
+        minutes = open(stored['minutes'], encoding='utf-8-sig').read()
+        summary = open(stored['summary'], encoding='utf-8-sig').read()
+        record('培训会议正文增加“培训要求”章节',
+               '## 二、培训要求' in minutes and '风险测评' in minutes and '务必' in minutes,
+               minutes[:240])
+        section = minutes.split('## 二、培训要求')[1].split('## 附：')[0]
+        record('培训要求只收必须/禁止类，不收“非常重视/希望”表态',
+               '非常重视' not in section)
+        record('培训要求不收错误销售话术与多段拼接',
+               '绝对安全' not in section and '第二' not in section)
+        record('培训要求不冒充待办（不输出会议要求表格）',
+               '## 三、会议要求' not in minutes and '| 事项 | 负责人 | 截止时间 |' not in minutes)
+        record('概要与纪要的功能说明区分',
+               '完整纪要与培训/会议要点见同目录《会议纪要》' in summary)
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def test_training_chatter_is_not_action():
     print('\n[3d] 培训客套/条件规则不进入待办')
     from modules.text_analyzer import extract_meeting_insights
@@ -321,6 +377,7 @@ def main():
     test_structured_minutes_document()
     test_communication_template()
     test_internal_training_stays_meeting()
+    test_training_requirements_section()
     test_training_chatter_is_not_action()
     test_legacy_strings_still_work()
     passed = sum(1 for _, ok, _ in RESULTS if ok)
