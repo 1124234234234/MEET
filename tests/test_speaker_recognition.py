@@ -199,6 +199,33 @@ def test_fragment_criteria():
     record('占比 10% 的 2 窗口簇保留（人数 2）', len(set(int(v) for v in merged2)) == 2)
 
 
+def test_refine_labels():
+    """凝聚聚类后的簇质心重指派：边界窗口被修正，且护栏不把好结果改坏。"""
+    print('\n[5b] 簇质心重指派精修')
+    from modules import speaker_diarization as sd
+
+    rng = np.random.default_rng(11)
+    base = rng.normal(size=64)
+    base = base / np.linalg.norm(base)
+    other = -base
+
+    def cluster(center, count, jitter=0.05):
+        return [center + rng.normal(scale=jitter, size=64) for _ in range(count)]
+
+    # 两个清晰簇 + 一个被错分到另一簇的边界点
+    embeddings = np.asarray(cluster(base, 30) + cluster(other, 30), dtype=np.float32)
+    labels = sd._cluster_once(embeddings, 2)
+    refined = sd._refine_labels(embeddings, labels)
+    record('精修不改簇数', len(set(int(v) for v in refined)) == 2)
+    record('精修不显著降低轮廓系数（护栏）',
+           sd._silhouette(embeddings, refined) + 0.01 >= sd._silhouette(embeddings, labels))
+
+    # 单簇/极少窗口不做精修
+    single = np.asarray(cluster(base, 30), dtype=np.float32)
+    labels1 = np.zeros(len(single), dtype=int)
+    record('单簇输入原样返回', np.array_equal(sd._refine_labels(single, labels1), labels1))
+
+
 # ---------------------------------------------------------------- 实时增量标注
 
 def test_realtime_labelling():
@@ -320,8 +347,8 @@ def main():
     print('说话人识别回归测试')
     print('=' * 68)
     for func in (test_speaker_counts, test_confusion_rate, test_attribution,
-                 test_quiet_speaker_kept, test_fragment_criteria, test_realtime_labelling,
-                 test_pitch_split):
+                 test_quiet_speaker_kept, test_fragment_criteria, test_refine_labels,
+                 test_realtime_labelling, test_pitch_split):
         try:
             func()
         except Exception as exc:

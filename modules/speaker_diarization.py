@@ -160,7 +160,28 @@ def extract_embeddings(y, sr, regions=None):
     if not embeddings:
         return [], np.zeros((0, 0), dtype=np.float32)
 
-    return kept_windows, np.asarray(embeddings, dtype=np.float32)
+    embeddings = np.asarray(embeddings, dtype=np.float32)
+
+    # 音高补充特征：不同说话人的基频范围不同，MFCC 倒谱对“谁在说”之外还受
+    # “说了什么”影响，加两维窗口基频特征能帮助区分音高明显不同的说话人。
+    # 基频按全场中位数归一化并压缩到 ±2 左右，避免尺度盖过 114 维倒谱特征。
+    try:
+        pitch = _window_pitch(y, kept_windows, sr)
+        voiced = np.where(pitch > 0, np.log2(np.maximum(pitch, 1e-6)), 0.0)
+        median_log = float(np.median(voiced[voiced > 0])) if np.any(voiced > 0) else 0.0
+        for index, (f0_log, is_voiced) in enumerate(zip(voiced, voiced > 0)):
+            if not is_voiced:
+                f0_log = median_log
+            extras = np.array([(f0_log - median_log) / 4.0, float(is_voiced)], dtype=np.float32)
+            embeddings[index] = np.concatenate([embeddings[index], extras])
+    except Exception as exc:
+        print(f'[说话人分离] 音高补充特征失败，跳过: {exc}')
+
+    norms = np.linalg.norm(embeddings, axis=1, keepdims=True)
+    norms[norms < 1e-8] = 1.0
+    embeddings = embeddings / norms
+
+    return kept_windows, embeddings.astype(np.float32)
 
 
 def _cosine_distance_matrix(embeddings):
@@ -320,6 +341,46 @@ def _merge_fragment_clusters(embeddings, labels, windows):
         if int(value) not in remap:
             remap[int(value)] = len(remap)
     return np.array([remap[int(v)] for v in result], dtype=int)
+
+
+def _refine_labels(embeddings, labels, iterations=5):
+    """
+    在凝聚聚类结果上做几轮「按簇中心重指派」的精修。
+
+    凝聚聚类只合并、不回头改已合并窗口的归属，说话人边界的窗口经常被分给
+    相邻簇。这里像 k-means 一样：用各簇归一化质心重新把每个窗口指派给
+    余弦最相似的簇，迭代几轮收敛。重指派只动标签、不动簇数。
+
+    精修可能把原本就好的结果改差，因此以轮廓系数做护栏：精修后轮廓系数
+    不显著下降（容差 0.01）才采纳，否则保留原标签。
+    """
+    labels = np.asarray(labels, dtype=int)
+    if len(labels) < 4 or len(np.unique(labels)) < 2:
+        return labels
+
+    before = _silhouette(embeddings, labels)
+    current = labels.copy()
+    for _ in range(iterations):
+        cluster_ids = sorted(np.unique(current))
+        centroids = []
+        for label in cluster_ids:
+            centroid = embeddings[current == label].mean(axis=0)
+            norm = np.linalg.norm(centroid)
+            if norm > 1e-8:
+                centroid = centroid / norm
+            centroids.append(centroid)
+        if len(centroids) < 2:
+            break
+        sims = embeddings @ np.stack(centroids, axis=1)
+        new_labels = np.array(cluster_ids)[np.argmax(sims, axis=1)]
+        if np.array_equal(new_labels, current):
+            break
+        current = new_labels
+
+    after = _silhouette(embeddings, current)
+    if after + 0.01 >= before:
+        return current
+    return labels
 
 
 def _smooth_labels(labels, size=3):
@@ -592,8 +653,14 @@ def diarize(audio_path=None, num_speakers=None, regions=None, audio=None, sr=DEF
         return []
     print(f'  [说话人分离] 嵌入向量 {embeddings.shape}，用时 {time.time()-t0:.1f}s')
 
+    max_speakers = MAX_SPEAKERS
+    try:
+        from config import Config
+        max_speakers = int(Config.SPEAKER_MAX_SPEAKERS)
+    except Exception:
+        pass
     n_speakers, diagnostics = select_speaker_count(
-        embeddings, num_speakers=num_speakers
+        embeddings, max_speakers=max_speakers, num_speakers=num_speakers
     )
     print(f'  [说话人分离] 估计说话人数 {n_speakers}（{diagnostics}）')
 
@@ -601,6 +668,10 @@ def diarize(audio_path=None, num_speakers=None, regions=None, audio=None, sr=DEF
         labels = np.zeros(len(windows), dtype=int)
     else:
         labels = _cluster_once(embeddings, n_speakers)
+        labels = _merge_fragment_clusters(embeddings, labels, windows)
+        # 精修：按簇质心重指派边界窗口，提高说话人边界附近的归属正确率
+        labels = _refine_labels(embeddings, labels)
+        # 精修后可能再次出现单窗口碎片，再并一次再平滑
         labels = _merge_fragment_clusters(embeddings, labels, windows)
         labels = _smooth_labels(labels)
 
