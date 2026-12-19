@@ -62,6 +62,8 @@ class Config:
 
     # 说话人分离的自动估计人数上限（普通会议不超过 6 人；大型会议可调大）
     SPEAKER_MAX_SPEAKERS = int(os.environ.get('SPEAKER_MAX_SPEAKERS', '6') or 6)
+    # 说话人嵌入来源：auto = 有本地 CAM++ 模型就用它，否则退回 MFCC；mfcc = 强制 MFCC
+    SPEAKER_EMBED_MODEL = os.environ.get('SPEAKER_EMBED_MODEL', 'auto').lower()
 
     # ASR 热词（行业词汇增强）：空格分隔，会与知识库关键词合并后交给识别引擎，
     # 同时注册进 jieba 词典（避免「中国人寿」被切成「中国」+「人寿」）。

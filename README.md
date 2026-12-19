@@ -509,10 +509,12 @@ python tests/make_ground_truth_audio.py        # 重新生成带标注的测试�
 
 ## 十、说明
 
-- **说话人分离**：MFCC 声纹嵌入 + 凝聚聚类 + 轮廓系数定人数（上限可用
-  `SPEAKER_MAX_SPEAKERS` 调整，默认 6 人）；聚类后做“簇质心重指派”精修并把
-  边界碎片并回最近簇，嵌入向量补充两维窗口基频特征帮助区分音高不同的说话人；
-  同声线变调音频由音高二次判断兜底。
+- **说话人分离**：默认用本地 **CAM++ 中文声纹模型（192 维嵌入）** + 凝聚聚类 +
+  轮廓系数定人数；模型缺失时自动退回 MFCC 特征（`SPEAKER_EMBED_MODEL=mfcc` 可
+  强制，`auto` 为默认）。聚类后做“簇质心重指派”精修并把边界碎片并回最近簇；
+  同声线变调音频由音高二次判断兜底。人数上限可用 `SPEAKER_MAX_SPEAKERS` 调整
+  （默认 6 人）。实时转写的增量说话人标注用 MFCC 快速刷新，会议结束后的
+  正式分析用 CAM++ 重跑，以最终结果为准。
 - **实时转写速度/精准度可调**：`REALTIME_SILENCE_SECONDS`（静音断句时长）、
   `REALTIME_FIRST_UNIT_SECONDS`（首句识别单元，默认 4 秒，越小首句越快）、
   `REALTIME_TARGET_UNIT_SECONDS`（后续识别单元，默认 6 秒）、

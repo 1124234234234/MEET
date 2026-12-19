@@ -125,11 +125,65 @@ def _build_windows(regions):
     return windows
 
 
-def extract_embeddings(y, sr, regions=None):
+def _speaker_model_embeddings(y, sr, windows, batch_size=32):
+    """
+    用 CAM++ 声纹模型提取 192 维说话人嵌入（批处理，L2 归一化）。
+
+    模型缺失 / 失败 / 有效窗口不足时返回 None，由调用方退回 MFCC 特征。
+    """
+    try:
+        from modules import model_registry
+        model = model_registry.get_speaker_model()
+        if model is None:
+            return None
+    except Exception:
+        return None
+
+    chunks = []
+    valid_windows = []
+    for start, end in windows:
+        chunk = y[int(start * sr):int(end * sr)]
+        if len(chunk) < int(0.3 * sr):
+            continue
+        chunks.append(chunk.astype(np.float32))
+        valid_windows.append((start, end))
+    if len(valid_windows) < 3:
+        return None
+
+    embeddings = []
+    kept_windows = []
+    try:
+        for offset in range(0, len(chunks), batch_size):
+            batch = chunks[offset:offset + batch_size]
+            results = model.generate(input=batch)
+            for (start, end), item in zip(valid_windows[offset:offset + batch_size], results):
+                raw = item.get('spk_embedding') if isinstance(item, dict) else None
+                if raw is None:
+                    continue
+                vector = np.asarray(raw, dtype=np.float32).ravel()
+                if vector.size == 0 or not np.all(np.isfinite(vector)):
+                    continue
+                norm = np.linalg.norm(vector)
+                if norm < 1e-8:
+                    continue
+                embeddings.append(vector / norm)
+                kept_windows.append((start, end))
+    except Exception as exc:
+        print(f'[说话人分离] CAM++ 嵌入提取失败，退回 MFCC 特征: {exc}')
+        return None
+
+    if len(embeddings) < 3:
+        return None
+    return kept_windows, np.asarray(embeddings, dtype=np.float32)
+
+
+def extract_embeddings(y, sr, regions=None, use_model=True):
     """
     提取说话人嵌入向量。
 
-    返回 (windows, embeddings)，embeddings 已做 L2 归一化，便于用余弦距离聚类。
+    优先使用 CAM++ 声纹模型（192 维，准确率高但慢，约 15 窗口/秒）；
+    use_model=False 或 SPEAKER_EMBED_MODEL=mfcc 时退回 MFCC 倒谱特征
+    （快，实时增量标注用）。返回 (windows, embeddings)，embeddings 已 L2 归一化。
     """
     if regions is None:
         regions = detect_speech_regions(y, sr=sr)
@@ -137,9 +191,17 @@ def extract_embeddings(y, sr, regions=None):
     if not regions:
         return [], np.zeros((0, 0), dtype=np.float32)
 
+    windows = _build_windows(regions)
+
+    if use_model and os.environ.get('SPEAKER_EMBED_MODEL', 'auto').lower() not in ('mfcc', 'off', '0'):
+        model_result = _speaker_model_embeddings(y, sr, windows)
+        if model_result is not None:
+            kept_windows, embeddings = model_result
+            print(f'  [说话人分离] CAM++ 声纹嵌入 {embeddings.shape}')
+            return kept_windows, embeddings
+
     features = _cmvn(_mfcc_features(y, sr))
 
-    windows = _build_windows(regions)
     embeddings = []
     kept_windows = []
 
@@ -614,7 +676,8 @@ def _split_by_pitch(y, windows, sr):
     return window_labels
 
 
-def diarize(audio_path=None, num_speakers=None, regions=None, audio=None, sr=DEFAULT_SR):
+def diarize(audio_path=None, num_speakers=None, regions=None, audio=None, sr=DEFAULT_SR,
+            use_model=True):
     """
     执行说话人分离。
 
@@ -648,7 +711,8 @@ def diarize(audio_path=None, num_speakers=None, regions=None, audio=None, sr=DEF
         regions = detect_speech_regions(y, sr=DEFAULT_SR)
     print(f'  [说话人分离] 语音片段 {len(regions)} 段，用时 {time.time()-t0:.1f}s')
 
-    windows, embeddings = extract_embeddings(y, DEFAULT_SR, regions=regions)
+    windows, embeddings = extract_embeddings(y, DEFAULT_SR, regions=regions,
+                                              use_model=use_model)
     if len(windows) == 0:
         return []
     print(f'  [说话人分离] 嵌入向量 {embeddings.shape}，用时 {time.time()-t0:.1f}s')
@@ -736,7 +800,7 @@ def assign_speakers_to_segments(segments, diarization, default_speaker='SPEAKER_
 
 
 def speaker_diarization_simple(audio_path=None, num_speakers=None, timeout=180,
-                              audio=None, sr=DEFAULT_SR):
+                              audio=None, sr=DEFAULT_SR, use_model=True):
     """
     兼容旧接口的说话人分离入口（内部改用声纹嵌入 + 凝聚聚类）。
 
@@ -750,7 +814,7 @@ def speaker_diarization_simple(audio_path=None, num_speakers=None, timeout=180,
     def _run():
         try:
             container.append(diarize(audio_path, num_speakers=num_speakers,
-                                     audio=audio, sr=sr))
+                                     audio=audio, sr=sr, use_model=use_model))
         except Exception as exc:
             print(f'[说话人分离] 失败: {exc}')
             container.append([])

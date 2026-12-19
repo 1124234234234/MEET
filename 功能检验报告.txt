@@ -655,5 +655,18 @@ bge-small-zh-v1.5 句向量余弦相似度；与关键词命中（权重 10 分�
      合成样本混淆率已接近 0，精修与基频收益主要落在真实人声边界与音高差异上，
      进一步提升需预训练声纹模型（ECAPA/pyannote）。
 
+54. **说话人识别换用预训练 CAM++ 声纹模型**（2026-12-19）：
+     - 引入 ModelScope 开源 CAM++（iic/speech_campplus_sv_zh-cn_16k-common，
+       192 维，约 28MB）作为首选声纹嵌入；模型缺失自动退回 MFCC，
+       SPEAKER_EMBED_MODEL=mfcc 可强制；实时增量标注仍用 MFCC，正式分析用 CAM++。
+     - 实测：gt_2spk 混淆率 3.55% → **0.00%**；gt_meeting 保持 0.00%；
+       test_speaker_recognition.py 18/18、test_voice_pipeline.py 53/53
+       （CER 4.04%/4.79%）、test_realtime_accuracy.py 6/6、
+       test_realtime_http.py 24/24 全部通过。
+     - 性能说明：CAM++ 约 15 窗口/秒（CPU），40 秒录音约 4 秒；长会议嵌入耗时
+       与整段重识别同量级，在后台正式分析中执行；实时刷新用 MFCC 不受影响。
+     - 部署：tools/download_models.py 增加 speaker 组（--only speaker，约 28MB），
+       模型包增加 models/speaker/ 目录。
+
 备注：视频/图像识别（参会人数视频统计、拍照签到、活体检测）不属于语音侧范围，
       本报告未做检验。

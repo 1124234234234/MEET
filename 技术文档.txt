@@ -1183,3 +1183,28 @@
   - 说明：合成测试音频的两路混淆率本就接近 0，精修与基频特征的收益主要体现在
     真实人声的边界归属与音高差异上；进一步提升需要预训练声纹模型
     （ECAPA-TDNN / pyannote），离线包内未包含。
+
+11.14 CAM++ 预训练声纹模型（2026-12-19 补充）
+
+  - 上一版瓶颈：MFCC 倒谱受“说了什么”影响，混淆率难再下降。
+  - 方案：引入 ModelScope 开源的 **CAM++（iic/speech_campplus_sv_zh-cn_16k-common，
+    192 维中文说话人嵌入，约 28MB）** 作为说话人分离的首选嵌入模型：
+    - 模型放在 models/speaker/，由 model_registry.get_speaker_model() 单例加载
+      （funasr.AutoModel，CPU）；/api/health 的 models 字段增加 speaker_model；
+    - speaker_diarization.extract_embeddings 先试 CAM++（批处理 32 窗口/批，
+      L2 归一化），模型缺失/失败/有效窗口不足时自动退回原 MFCC 特征；
+      SPEAKER_EMBED_MODEL=mfcc 可强制 MFCC；
+    - 实时转写的增量说话人标注（每 15s 刷新）继续用 MFCC（快，~0.2s），
+      会议结束的正式分析用 CAM++ 重跑，停止后以最终结果为准；
+    - tools/download_models.py 增加 speaker 组下载与 --check。
+  - 效果（真实模型回放）：
+    - gt_2spk 说话人混淆率 3.55% → **0.00%**（人数 2/2）；
+    - gt_meeting 混淆率 0.00%（人数 3/3）保持；
+    - test_speaker_recognition.py 18/18，test_voice_pipeline.py 53/53
+      （CER 4.04%/4.79% 不变），test_realtime_accuracy.py 6/6、
+      test_realtime_http.py 24/24 回归通过。
+  - 性能：CAM++ 嵌入约 15 窗口/秒（CPU，i7-14650HX），40 秒录音约 4 秒；
+    1 小时会议约 8 分钟，与整段重识别（RTF≈0.1）同量级，放在后台正式分析里
+    可接受；实时刷新仍走 MFCC，不受影响。
+  - 备注：未选 pyannote 是因为其模型需要 HF_TOKEN 联网授权；CAM++ 来自
+    ModelScope、无授权门槛、中文场景更合适。

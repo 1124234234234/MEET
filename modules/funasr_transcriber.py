@@ -197,8 +197,10 @@ class FunASRRealtimeTranscriber:
             from modules import speaker_diarization
 
             audio = np.concatenate(self.all_audio_data)
+            # 实时增量标注用 MFCC 特征（快，几十毫秒级）；最终会议分析会再用
+            # CAM++ 声纹模型重跑一遍，停止后以最终结果为准。
             turns = speaker_diarization.speaker_diarization_simple(
-                audio=audio, sr=self.sr, timeout=60)
+                audio=audio, sr=self.sr, timeout=60, use_model=False)
             if not turns:
                 return False
             self.speaker_segments = turns

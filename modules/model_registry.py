@@ -17,11 +17,13 @@ warnings.filterwarnings('ignore')
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MODELS_DIR = os.path.join(BASE_DIR, 'models')
 FUNASR_DIR = os.path.join(MODELS_DIR, 'funasr')
+SPEAKER_DIR = os.path.join(MODELS_DIR, 'speaker')
 
 _lock = threading.RLock()
 
 _funasr_pipeline = None
 _funasr_vad_fine = None
+_speaker_model = None
 _sentence_transformers = {}
 
 
@@ -206,6 +208,60 @@ def get_sentence_transformer(language='zh'):
     return _sentence_transformers[cache_key]
 
 
+def find_speaker_model():
+    """在 models/speaker 下找 CAM++ 声纹模型目录（含 campplus 权重）。"""
+    if not os.path.isdir(SPEAKER_DIR):
+        return None
+    for name in sorted(os.listdir(SPEAKER_DIR)):
+        if 'campplus' not in name.lower():
+            continue
+        path = _snapshot_dir(os.path.join(SPEAKER_DIR, name))
+        has_weight = any(
+            os.path.exists(os.path.join(path, f))
+            for f in ('campplus_cn_common.bin', 'model.pt', 'pytorch_model.bin')
+        )
+        if has_weight:
+            return path
+    return None
+
+
+def get_speaker_model():
+    """
+    加载并缓存 CAM++ 中文说话人嵌入模型（192 维声纹向量）。
+
+    本地模型缺失时返回 None，说话人分离自动退回 MFCC 特征（见
+    speaker_diarization.extract_embeddings）。
+    """
+    global _speaker_model
+    if _speaker_model is not None:
+        return _speaker_model
+
+    with _lock:
+        if _speaker_model is not None:
+            return _speaker_model
+
+        model_dir = find_speaker_model()
+        if not model_dir:
+            print('[模型] 未找到本地 CAM++ 声纹模型（models/speaker），说话人分离用 MFCC 特征')
+            return None
+        try:
+            from funasr import AutoModel
+
+            print('[模型] 正在加载 CAM++ 说话人嵌入模型...')
+            _speaker_model = AutoModel(
+                model=model_dir,
+                disable_update=True,
+                device='cpu',
+                disable_pbar=True,
+            )
+            print('[模型] CAM++ 说话人嵌入模型加载完成')
+        except Exception as exc:
+            print(f'[模型] CAM++ 加载失败，退回 MFCC 特征: {exc}')
+            _speaker_model = None
+
+    return _speaker_model
+
+
 def warmup(include_transcriber=True):
     """启动预热：把最常用的模型提前加载好，避免首次请求超时。"""
     if include_transcriber:
@@ -224,5 +280,6 @@ def status():
         'funasr_punc': paths['punc'],
         'embedding_model': bge,
         'summary_model': qwen,
+        'speaker_model': find_speaker_model() is not None,
         'ready': paths['asr'] is not None and bge,
     }
