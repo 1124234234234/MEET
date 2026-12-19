@@ -440,12 +440,13 @@ python reanalyze_minutes.py --dry-run         # 先看会变多少，不写库
 ## 八、测试
 
 ```bash
-python tests/run_all_tests.py                  # 全部测试（12 个文件，约 15 分钟）
+python tests/run_all_tests.py                  # 全部测试（13 个文件，约 15 分钟）
 python tests/run_all_tests.py --with-text-models  # 连大模型摘要一起测（更吃内存）
 python tests/run_all_tests.py --quick          # 只跑语音链路与实时转写
 python tests/test_minutes_quality.py           # 纪要结构/待办/决议/数字校验（不加载模型）
 python tests/test_data_retention.py            # 会议数据保存周期清理（不加载模型）
 python tests/test_periodic_report.py           # 日报/周报/月报分桶与统计（不加载模型）
+python tests/test_topic_drift.py               # 合规“偏离主题”语义检测（假模型，不加载模型）
 python tests/test_voice_pipeline.py            # 语音链路量化评测（含 CER / 混淆率）
 python tests/test_voice_pipeline.py --quick     # 跳过需要加载模型的重型用例
 python tests/test_realtime_accuracy.py         # 实时链路 CER（按浏览器分块回放音频）
@@ -515,6 +516,10 @@ python tests/make_ground_truth_audio.py        # 重新生成带标注的测试�
 - **周期报表**：合规报告页提供「生成日报/周报/月报」按钮，按天/周/月汇总会议场次、
   平均合规评分、风险内容与遗漏要点数量、发言人数（音频侧只能统计发言人数，
   不等同于视频画面识别的人头数）。
+- **风险内容识别**：禁止语境（“禁止承诺保本保收益”这类培训表述）不会误判为风险；
+  除风险关键词与违规话术模式（收益翻倍/打擦边球等）外，还按句向量与全场语义中心的
+  相对距离做「偏离主题」检测——讨论天气、球赛这类不含风险词的跑题内容也会被标记出
+  时间节点，供人工复核；模型未加载、分句太少或跑题占比过高时会自动跳过，避免误伤。
 - 合规评分由四项加权构成：语义相似度 40 分、必传要点覆盖 30 分、
   风险识别 20 分、关键词匹配 10 分（权重可在知识库页面调整）。
 - 风险识别区分「禁止语境」——例如合规培训中说「禁止使用保本保收益这类表述」

@@ -260,8 +260,13 @@ def calculate_compliance_score(transcription_text, knowledge_base_items, score_w
     
     semantic_risks = detect_semantic_risks(transcription_text, transcription_segments)
     risk_time_markers.extend(semantic_risks)
-    
-    risk_score = max(0, weights['risk_detection'] - len(risk_keywords_found) * 5 - len(semantic_risks) * 3)
+
+    # 语义「偏离主题」：跑题内容不含风险词，关键词匹配发现不了，这里按句向量中心距离补充
+    drift_risks = detect_topic_drift(transcription_segments, transcription_text)
+    risk_time_markers.extend(drift_risks)
+
+    risk_score = max(0, weights['risk_detection'] - len(risk_keywords_found) * 5
+                     - len(semantic_risks) * 3 - len(drift_risks) * 2)
     score_components['risk_detection'] = risk_score
     
     # 4. 关键词命中（10分）- 只统计最相关政策的关键词
@@ -290,6 +295,9 @@ def calculate_compliance_score(transcription_text, knowledge_base_items, score_w
     
     # 生成建议
     suggestions = generate_suggestions(total_score, covered_points, all_required_points, risk_keywords_found)
+    if drift_risks:
+        suggestions.append(
+            f'发现 {len(drift_risks)} 处疑似偏离主题的发言，已标记对应时间节点，请人工复核')
     if template_rejected:
         # 明确告知「没有适用的模板」，并给出可操作的方向，而不是让用户以为真的漏了一堆要点
         suggestions.insert(0, (
@@ -466,6 +474,9 @@ def detect_semantic_risks(text, segments=None):
         (r'这东西没用|没必要|浪费时间', '消极负面', 'high'),
         (r'客户傻|客户不懂|客户好忽悠', '表述不当', 'high'),
         (r'上级不知道|领导不会查|没人知道', '表述不当', 'high'),
+        # 金融/保险销售场景的常见违规话术
+        (r'收益翻倍|保证不亏|国家兜底|内部消息|包赚不赔|稳赚不赔|必涨', '表述不当', 'high'),
+        (r'打擦边球|钻空子|钻漏洞', '表述不当', 'medium'),
     ]
 
     negative_sentiment_patterns = [
@@ -474,10 +485,77 @@ def detect_semantic_risks(text, segments=None):
         (r'不乐观|堪忧|危险|隐患', '消极负面', 'medium'),
         (r'反对意见|抵制|拒绝执行', '消极负面', 'high'),
         (r'抱怨|不满|牢骚|指责', '消极负面', 'medium'),
+        (r'管不了|不关我事|应付一下|走过场|糊弄一下|随便应付', '消极负面', 'medium'),
     ]
 
     return (_scan_risk_patterns(text, segments, inappropriate_patterns)
             + _scan_risk_patterns(text, segments, negative_sentiment_patterns))
+
+
+# 偏离主题检测参数
+_DRIFT_MIN_SEGMENT_CHARS = 8     # 太短的分句（语气词/寒暄）不参与判断
+_DRIFT_SIM_CAP = 0.68            # 与全场语义中心的相似度高于该值的分句一律不判跑题
+_DRIFT_SIM_MARGIN = 0.06         # 低于「中位相似度 - 该差值」才判跑题（相对判据，避免绝对阈值失灵）
+_DRIFT_MIN_SEGMENTS = 3          # 分句太少时中心不可靠，不做判断
+_DRIFT_MAX_RATIO = 0.6           # 超过该比例的分句都“跑题”时，说明全场内容本身发散，中心不可靠
+
+
+def detect_topic_drift(segments, text=None):
+    """
+    语义「偏离主题」检测（需求「自动识别偏离主题的内容并标记时间节点」）。
+
+    思路：把每个足够长的分句编码成句向量，取全场句向量的稳健中心（逐维中位数，
+    避免少数跑题内容把均值带偏），再把每个分句与中心比较，相似度过低的分句
+    标记为「偏离主题」。这与关键词匹配互补 —— 讨论天气、八卦、私事这类跑题
+    内容不含任何风险词，关键词匹配发现不了，语义中心距离可以。
+
+    没有加载语义模型、分句太少、或跑题比例过高（中心不可信）时返回空列表，
+    宁可漏报也不误伤整场会议。
+    """
+    if not segments or len(segments) < _DRIFT_MIN_SEGMENTS:
+        return []
+    try:
+        model = _get_compliance_model()
+        if model is None:
+            return []
+        from sentence_transformers import util
+
+        usable = [(seg, (seg.get('text') or '').strip())
+                  for seg in segments if len((seg.get('text') or '').strip()) >= _DRIFT_MIN_SEGMENT_CHARS]
+        if len(usable) < _DRIFT_MIN_SEGMENTS:
+            return []
+
+        texts = [s for _, s in usable]
+        encoded = model.encode(texts, convert_to_tensor=True)
+        if encoded is None or len(encoded) < _DRIFT_MIN_SEGMENTS:
+            return []
+
+        centroid = encoded.median(dim=0).values
+        similarities = util.cos_sim(encoded, centroid.unsqueeze(0)).squeeze(1)
+        median_sim = float(similarities.median())
+        # 相对判据 + 绝对上限：既要比全场中位明显低，又不能超过 0.68 的高相似区间
+        threshold = min(_DRIFT_SIM_CAP, median_sim - _DRIFT_SIM_MARGIN)
+        drift_indices = [i for i, sim in enumerate(similarities)
+                         if float(sim) < threshold]
+
+        if not drift_indices or len(drift_indices) / len(usable) > _DRIFT_MAX_RATIO:
+            return []
+
+        risks = []
+        for index in drift_indices:
+            seg, sentence = usable[index]
+            risks.append({
+                'keyword': '偏离主题',
+                'category': '偏离主题',
+                'start_time': seg.get('start_time', 0),
+                'end_time': seg.get('end_time', 0),
+                'text': sentence,
+                'severity': 'medium',
+            })
+        return risks
+    except Exception as exc:
+        print(f'[合规] 偏离主题检测失败: {exc}')
+        return []
 
 
 def compute_semantic_similarity(text1, text2):
