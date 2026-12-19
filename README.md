@@ -440,10 +440,12 @@ python reanalyze_minutes.py --dry-run         # 先看会变多少，不写库
 ## 八、测试
 
 ```bash
-python tests/run_all_tests.py                  # 全部测试（10 个文件，约 15 分钟）
+python tests/run_all_tests.py                  # 全部测试（12 个文件，约 15 分钟）
 python tests/run_all_tests.py --with-text-models  # 连大模型摘要一起测（更吃内存）
 python tests/run_all_tests.py --quick          # 只跑语音链路与实时转写
 python tests/test_minutes_quality.py           # 纪要结构/待办/决议/数字校验（不加载模型）
+python tests/test_data_retention.py            # 会议数据保存周期清理（不加载模型）
+python tests/test_periodic_report.py           # 日报/周报/月报分桶与统计（不加载模型）
 python tests/test_voice_pipeline.py            # 语音链路量化评测（含 CER / 混淆率）
 python tests/test_voice_pipeline.py --quick     # 跳过需要加载模型的重型用例
 python tests/test_realtime_accuracy.py         # 实时链路 CER（按浏览器分块回放音频）
@@ -498,12 +500,21 @@ python tests/make_ground_truth_audio.py        # 重新生成带标注的测试�
 | GET/PUT | `/api/score-weights` | 合规评分权重配置 |
 | GET | `/api/reports/meeting-summary/<id>` | 会议纪要报表（HTML） |
 | GET | `/api/reports/compliance-trend` | 合规趋势报表（HTML） |
+| GET | `/api/reports/periodic?period=day\|week\|month` | 日报/周报/月报（HTML，按周期汇总合规走势） |
 | POST | `/api/v1/transcribe` | 第三方语音转写与合规分析 |
 
 ---
 
 ## 十、说明
 
+- **数据保存周期**：设置环境变量 `DATA_RETENTION_DAYS=N`（0/负数 = 永久保存）后，
+  运行 `python prune_meetings.py --days N` 清理超过 N 天的会议——数据库里的会议/转写/
+  合规报告记录，以及 `records/` 纪要目录、`uploads/` 原始与预处理音频；支持
+  `--dry-run`（只统计）和 `--list`（列出过期会议）。只删除 records 与 uploads 目录内
+  的路径，其它路径会被跳过并记录，避免误删。
+- **周期报表**：合规报告页提供「生成日报/周报/月报」按钮，按天/周/月汇总会议场次、
+  平均合规评分、风险内容与遗漏要点数量、发言人数（音频侧只能统计发言人数，
+  不等同于视频画面识别的人头数）。
 - 合规评分由四项加权构成：语义相似度 40 分、必传要点覆盖 30 分、
   风险识别 20 分、关键词匹配 10 分（权重可在知识库页面调整）。
 - 风险识别区分「禁止语境」——例如合规培训中说「禁止使用保本保收益这类表述」

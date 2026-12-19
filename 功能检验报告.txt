@@ -604,5 +604,21 @@ bge-small-zh-v1.5 句向量余弦相似度；与关键词命中（权重 10 分�
      回填后 15 场有“培训要求”章节；会议 77 为摘要 + 培训要求 + 附录。
      测试：test_minutes_quality.py 44/44，test_meeting_documents.py 74/74。
 
+50. **数据管理功能补齐**（2026-12-19）：
+     - 需求中的“日报/周报/月报”与“数据保存周期可自定义”此前缺失，本次实现：
+       - 新增周期报表接口 GET /api/reports/periodic?period=day|week|month，
+         按日/周/月汇总会议场次、平均合规评分、平均时长、风险项、遗漏要点、
+         发言人数；前端“合规报告”页增加生成日报/周报/月报按钮；
+       - 新增 DATA_RETENTION_DAYS 配置与 prune_meetings.py 清理脚本
+         （--days/--dry-run/--list），过期会议删除数据库记录、records/ 纪要目录、
+         uploads/ 原始与预处理音频；只删除 records/uploads 目录内路径，越界路径
+         跳过并记录，防止误删；
+       - 报表注明“参会人数为音频侧发言人数，不等同视频画面人头数”。
+     - 测试：test_data_retention.py 10/10，test_periodic_report.py 12/12；
+       test_minutes_quality.py 44/44，test_meeting_documents.py 74/74 回归通过；
+       全量测试文件增至 12 个。
+     - 未覆盖：出勤率趋势与部门横向对比依赖视频侧人数与会议-部门字段，
+       仍待视频/边缘侧与数据模型补充。
+
 备注：视频/图像识别（参会人数视频统计、拍照签到、活体检测）不属于语音侧范围，
       本报告未做检验。

@@ -1411,6 +1411,35 @@ def get_compliance_trend_report():
     html_report = generate_report_html('compliance_trend', report)
     return html_report, 200, {'Content-Type': 'text/html; charset=utf-8'}
 
+@app.route('/api/reports/periodic')
+def get_periodic_report():
+    """日报/周报/月报：按 day/week/month 汇总合规评分走势、风险与遗漏要点。"""
+    from modules.report_generator import generate_periodic_report, generate_report_html
+
+    period = request.args.get('period', 'week')
+    if period not in ('day', 'week', 'month'):
+        return jsonify({'code': 400, 'message': 'period 仅支持 day/week/month'}), 400
+
+    meetings = Meeting.query.filter_by(status='finished').order_by(Meeting.date).all()
+    if not meetings:
+        return jsonify({'code': 404, 'message': '暂无会议数据'}), 404
+
+    meetings_data = []
+    for meeting in meetings:
+        item = meeting.to_dict()
+        report = ComplianceReport.query.filter_by(meeting_id=meeting.id).first()
+        item['compliance_report'] = report.to_dict() if report else None
+        # 周期报表需要按场统计发言人数
+        item['transcriptions'] = [t.to_dict() for t in meeting.transcriptions]
+        meetings_data.append(item)
+
+    report = generate_periodic_report(meetings_data, period)
+    if not report:
+        return jsonify({'code': 404, 'message': '暂无会议数据'}), 404
+
+    html_report = generate_report_html('periodic', report)
+    return html_report, 200, {'Content-Type': 'text/html; charset=utf-8'}
+
 @app.route('/api/meeting-status')
 def get_meeting_status_detection():
     import sounddevice as sd

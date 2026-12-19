@@ -385,8 +385,11 @@
         <div class="tab-content" id="reports">
             <div class="card">
                 <div class="card-title">📊 合规报告统计</div>
-                <div style="display:flex; gap:12px; margin-bottom:16px;">
+                <div style="display:flex; gap:12px; margin-bottom:16px; flex-wrap:wrap;">
                     <button class="btn btn-primary" onclick="exportComplianceTrend()">生成合规趋势报表</button>
+                    <button class="btn btn-primary" onclick="exportPeriodicReport('day')">生成日报</button>
+                    <button class="btn btn-primary" onclick="exportPeriodicReport('week')">生成周报</button>
+                    <button class="btn btn-primary" onclick="exportPeriodicReport('month')">生成月报</button>
                 </div>
                 <div class="row">
                     <div class="stat-card" style="background:linear-gradient(135deg, #52c41a 0%, #73d13d 100%)">
@@ -2423,6 +2426,10 @@
 
         function exportComplianceTrend() {
             window.open(`${API_BASE}/reports/compliance-trend`, '_blank');
+        }
+
+        function exportPeriodicReport(period) {
+            window.open(`${API_BASE}/reports/periodic?period=${period}`, '_blank');
         }
 
         loadMeetingList();

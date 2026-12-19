@@ -1099,3 +1099,26 @@
     完整内容仍在摘要/讨论要点附录/全文。回填后 15 场有“培训要求”章节（主要是培训/测试录音）；
     后续可把摘要中的要求句也结构化，或扩展为独立“合规要求”字段。
   - 测试：test_minutes_quality.py 44/44，test_meeting_documents.py 74/74。
+
+11.10 数据管理：周期报表与数据保存周期（2026-12-19 补充）
+
+  - 需求缺口：需求文档（四）数据管理要求日报/周报/月报、出勤率趋势、部门横向对比、
+    保存周期可自定义；此前只有单场会议汇总和合规趋势 HTML。
+  - 周期报表：
+    - report_generator.py 新增 generate_periodic_report(period=day|week|month)：
+      按日/周（周一为桶）/月分组，统计每桶会议场次、平均合规分、平均时长、
+      风险项数、遗漏要点数、发言人数（按场去重）。
+    - 新增接口 GET /api/reports/periodic?period=day|week|month，前端“合规报告”页
+      增加生成日报/周报/月报按钮。
+    - 说明：音频侧只能统计“发言人数”，不等于视频画面头部人数；报表页脚已注明。
+      “出勤率趋势/部门横向对比”需要视频侧人数与会议-部门字段，暂不在此侧实现。
+  - 数据保存周期：
+    - config.py 新增 DATA_RETENTION_DAYS（环境变量，默认 0=永久保存）。
+    - modules/data_retention.py：prune_meetings(days, dry_run) 清理过期会议的
+      数据库记录（meeting/transcription/compliance_report）与磁盘文件
+      （records/ 纪要目录、uploads/ 原始音频与 _processed.wav 预处理音频）。
+    - 安全约束：只删除 records 与 uploads 目录内的路径，其它路径跳过并记录；
+      默认 dry_run=True 不删除；提供 prune_meetings.py 命令行（--days/--dry-run/--list）。
+  - 测试：新增 test_data_retention.py 10/10、test_periodic_report.py 12/12，
+    并加入 run_all_tests 计划；全量测试文件增至 12 个。
+    回归：test_minutes_quality.py 44/44、test_meeting_documents.py 74/74。

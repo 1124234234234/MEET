@@ -33,6 +33,10 @@ class Config:
     # 内存压缩反而更慢）。详见 modules/text_analyzer.py 的 QWEN_LOAD_DTYPE 注释。
     SUMMARY_MODEL_DTYPE = os.environ.get('SUMMARY_MODEL_DTYPE', 'auto')
 
+    # 会议数据保存周期（天）：超过该天数的会议记录、转写、音频与纪要文件将被清理。
+    # 0 或负数 = 永久保存（默认）。用 prune_meetings.py 执行清理，支持 --dry-run。
+    DATA_RETENTION_DAYS = int(os.environ.get('DATA_RETENTION_DAYS', '0') or 0)
+
     # ASR 热词（行业词汇增强）：空格分隔，会与知识库关键词合并后交给识别引擎，
     # 同时注册进 jieba 词典（避免「中国人寿」被切成「中国」+「人寿」）。
     # 对应需求「利用行业词汇库建立热词增强的语音识别解码网络」。

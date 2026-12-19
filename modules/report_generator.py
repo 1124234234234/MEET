@@ -3,10 +3,12 @@
 生成会议统计报表、合规分析报表
 支持导出为PDF和Excel格式
 """
-from datetime import datetime
+from datetime import datetime, timedelta
 from io import BytesIO
 import json
 import html
+
+_PERIOD_LABELS = {'day': '日报', 'week': '周报', 'month': '月报'}
 
 # 各 HTML 生成函数内部的局部变量 html 会遮蔽 html 模块，故用模块级别的别名调用转义函数
 _escape_html = html.escape
@@ -113,6 +115,129 @@ def generate_recommendations(avg_score, risk_count, missing_points_count):
     return recommendations
 
 
+def _parse_date(value):
+    """把 isoformat 字符串或 datetime 统一成 datetime（解析失败返回 None）。"""
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, str) and value:
+        try:
+            return datetime.fromisoformat(value)
+        except ValueError:
+            return None
+    return None
+
+
+def _period_bucket(dt, period):
+    """
+    按周期把时间归桶：
+      day    -> YYYY-MM-DD
+      week   -> 以周一为桶（key=周一日期，label=周一~周日）
+      month  -> YYYY-MM
+    """
+    if period == 'day':
+        return dt.strftime('%Y-%m-%d'), dt.strftime('%Y-%m-%d')
+    if period == 'month':
+        return dt.strftime('%Y-%m'), dt.strftime('%Y-%m')
+    monday = dt - timedelta(days=dt.weekday())
+    sunday = monday + timedelta(days=6)
+    return (monday.strftime('%Y-%m-%d'),
+            f'{monday.strftime("%Y-%m-%d")}~{sunday.strftime("%Y-%m-%d")}')
+
+
+def _periodize(meetings_data, period):
+    """把会议按周期分组，返回按时间排序的 [(key, label, [meeting, ...])]."""
+    buckets = {}
+    for meeting in meetings_data:
+        dt = _parse_date(meeting.get('date'))
+        if dt is None:
+            continue
+        key, label = _period_bucket(dt, period)
+        buckets.setdefault(key, (label, []))[1].append(meeting)
+    return [(key, label, items) for key, (label, items) in sorted(buckets.items())]
+
+
+def generate_periodic_report(meetings_data, period='week'):
+    """
+    生成日报/周报/月报：按周期汇总会议场次、合规评分走势、风险与遗漏要点、
+    发言人数（音频侧只能统计到发言人数，不等同画面头部人数）。
+    """
+    if period not in _PERIOD_LABELS:
+        period = 'week'
+    buckets = _periodize(meetings_data, period)
+    if not buckets:
+        return None
+
+    def _count(items, field):
+        return sum(1 for m in items if m.get(field))
+
+    period_rows = []
+    total_score = 0
+    scored = 0
+    total_risk = 0
+    total_missing = 0
+    total_duration = 0
+    for key, label, items in buckets:
+        scores = [m.get('total_score') for m in items if m.get('total_score') is not None]
+        avg_score = round(sum(scores) / len(scores), 2) if scores else None
+        durations = [m.get('duration') or 0 for m in items]
+        avg_duration = round(sum(durations) / len(items), 0)
+        risk = 0
+        missing = 0
+        speakers = 0
+        for m in items:
+            compliance = m.get('compliance_report') or {}
+            risk_raw = compliance.get('risk_keywords') or []
+            if isinstance(risk_raw, str):
+                try:
+                    risk_raw = json.loads(risk_raw)
+                except ValueError:
+                    risk_raw = []
+            missing_raw = compliance.get('missing_points') or []
+            if isinstance(missing_raw, str):
+                try:
+                    missing_raw = json.loads(missing_raw)
+                except ValueError:
+                    missing_raw = []
+            risk += len(risk_raw)
+            missing += len(missing_raw)
+            speakers += len({s.get('speaker') for s in (m.get('transcriptions') or [])
+                             if s.get('speaker')})
+        total_risk += risk
+        total_missing += missing
+        total_duration += sum(durations)
+        total_score += sum(scores)
+        scored += len(scores)
+        period_rows.append({
+            'period': key,
+            'label': label,
+            'meetings': len(items),
+            'avg_score': avg_score,
+            'avg_duration': avg_duration,
+            'risk_items': risk,
+            'missing_points': missing,
+            'speakers': speakers,
+        })
+
+    report = {
+        'report_time': datetime.now().isoformat(),
+        'period': period,
+        'period_label': _PERIOD_LABELS[period],
+        'time_range': {'start': buckets[0][0], 'end': buckets[-1][0]},
+        'statistics': {
+            'total_meetings': len(meetings_data),
+            'total_periods': len(buckets),
+            'avg_score': round(total_score / scored, 2) if scored else 0,
+            'avg_duration': round(total_duration / len(meetings_data), 0),
+            'total_risk_items': total_risk,
+            'total_missing_points': total_missing,
+        },
+        'period_data': period_rows,
+        'recommendations': generate_recommendations(
+            round(total_score / scored, 2) if scored else 0, total_risk, total_missing),
+    }
+    return report
+
+
 def generate_report_html(report_type, data):
     """
     生成HTML格式报表
@@ -121,6 +246,8 @@ def generate_report_html(report_type, data):
         return _generate_meeting_summary_html(data)
     elif report_type == 'compliance_trend':
         return _generate_compliance_trend_html(data)
+    elif report_type == 'periodic':
+        return _generate_periodic_report_html(data)
     return '<html><body><h1>未知报表类型</h1></body></html>'
 
 
@@ -296,6 +423,90 @@ def _generate_compliance_trend_html(data):
             <div>不合格 ({_escape_html(str(stats['score_distribution']['fail']))}): <div class="distribution-bar dist-fail" style="width:{_escape_html(str(stats['score_distribution']['fail']/stats['total_meetings']*100))}%"></div></div>
         </div>
         
+        <div class="section">
+            <div class="section-title">改进建议</div>
+            {''.join([f'<div class="suggestion">{_escape_html(str(s))}</div>' for s in data.get('recommendations', [])])}
+        </div>
+    </body>
+    </html>
+    """
+    return html
+
+
+def _generate_periodic_report_html(data):
+    """生成日报/周报/月报 HTML 报表。"""
+    stats = data['statistics']
+    rows = data.get('period_data') or []
+
+    def _fmt_score(score):
+        return '--' if score is None else _escape_html(str(score))
+
+    body_rows = ''
+    for row in rows:
+        body_rows += (
+            '<tr>'
+            f'<td>{_escape_html(str(row["label"]))}</td>'
+            f'<td>{_escape_html(str(row["meetings"]))}</td>'
+            f'<td>{_fmt_score(row["avg_score"])}</td>'
+            f'<td>{_escape_html(str(row["avg_duration"]))}</td>'
+            f'<td>{_escape_html(str(row["risk_items"]))}</td>'
+            f'<td>{_escape_html(str(row["missing_points"]))}</td>'
+            f'<td>{_escape_html(str(row["speakers"]))}</td>'
+            '</tr>'
+        )
+
+    html = f"""
+    <html>
+    <head>
+        <title>{_escape_html(str(data['period_label']))} - 会议室智能合规分析系统</title>
+        <style>
+            body {{ font-family: 'Microsoft YaHei', Arial, sans-serif; margin: 40px; }}
+            .header {{ border-bottom: 2px solid #667eea; padding-bottom: 20px; margin-bottom: 30px; }}
+            .header h1 {{ color: #667eea; }}
+            .stat-card {{ display: inline-block; width: 180px; padding: 16px; margin: 8px; border-radius: 12px; text-align: center; }}
+            .stat-card-blue {{ background: #e6f7ff; }}
+            .stat-card-green {{ background: #f6ffed; }}
+            .stat-card-yellow {{ background: #fffbe6; }}
+            .stat-card-red {{ background: #fff2f0; }}
+            .stat-value {{ font-size: 28px; font-weight: bold; }}
+            .stat-label {{ font-size: 13px; color: #666; margin-top: 6px; }}
+            .section {{ margin-bottom: 30px; }}
+            .section-title {{ font-size: 18px; font-weight: bold; color: #667eea; margin-bottom: 15px; }}
+            .trend-table {{ width: 100%; border-collapse: collapse; }}
+            .trend-table th, .trend-table td {{ border: 1px solid #eee; padding: 10px; text-align: center; }}
+            .trend-table th {{ background: #f8f9fa; }}
+            .suggestion {{ background: #f6ffed; padding: 10px; margin: 8px 0; border-radius: 4px; border-left: 4px solid #52c41a; }}
+            .muted {{ color: #999; font-size: 13px; }}
+        </style>
+    </head>
+    <body>
+        <div class="header">
+            <h1>{_escape_html(str(data['period_label']))}</h1>
+            <p>统计周期: {_escape_html(str(data['time_range']['start']))} ~ {_escape_html(str(data['time_range']['end']))}</p>
+            <p class="muted">说明：参会人数为音频侧统计的发言人数，不等同于视频画面识别的人头数。</p>
+        </div>
+
+        <div class="section">
+            <div class="section-title">总体统计</div>
+            <div class="stat-card stat-card-blue"><div class="stat-value">{_escape_html(str(stats['total_meetings']))}</div><div class="stat-label">会议总数</div></div>
+            <div class="stat-card stat-card-green"><div class="stat-value">{_escape_html(str(stats['avg_score']))}</div><div class="stat-label">平均合规评分</div></div>
+            <div class="stat-card stat-card-yellow"><div class="stat-value">{_escape_html(str(stats['avg_duration']))}</div><div class="stat-label">平均时长(分钟)</div></div>
+            <div class="stat-card stat-card-red"><div class="stat-value">{_escape_html(str(stats['total_risk_items']))}</div><div class="stat-label">风险内容总数</div></div>
+        </div>
+
+        <div class="section">
+            <div class="section-title">分周期明细</div>
+            <table class="trend-table">
+                <thead>
+                    <tr>
+                        <th>周期</th><th>会议数</th><th>平均合规分</th><th>平均时长(分)</th>
+                        <th>风险项</th><th>遗漏要点</th><th>发言人数(合计)</th>
+                    </tr>
+                </thead>
+                <tbody>{body_rows}</tbody>
+            </table>
+        </div>
+
         <div class="section">
             <div class="section-title">改进建议</div>
             {''.join([f'<div class="suggestion">{_escape_html(str(s))}</div>' for s in data.get('recommendations', [])])}
