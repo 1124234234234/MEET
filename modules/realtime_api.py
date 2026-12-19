@@ -191,6 +191,9 @@ def stop_session(session_id, *, app, socketio=None, on_done=None):
                     progress_callback=progress,
                     enable_diarization=True,
                     hotwords=transcriber.hotwords,
+                    # 摘要先用抽取式（秒级）出结果，大模型版后台优化：
+                    # 否则用户要对着进度条等 1~2 分钟
+                    defer_summary=True,
                 )
 
             if analysis:
@@ -204,6 +207,15 @@ def stop_session(session_id, *, app, socketio=None, on_done=None):
 
             result['meeting_id'] = meeting_id
             result['id'] = meeting_id
+
+            # 入库后把大模型摘要放到后台优化（摘要抽取式版本已经先返回给用户）
+            if meeting_id and analysis and analysis.get('summary_pending'):
+                try:
+                    from modules import meeting_store
+
+                    meeting_store.schedule_summary_refinement(meeting_id)
+                except Exception as exc:
+                    print(f'[实时转写] 排入后台摘要优化失败（保留抽取式摘要）: {exc}')
 
             with _lock:
                 entry = _results.get(session_id)

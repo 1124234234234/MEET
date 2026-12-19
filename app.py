@@ -420,7 +420,7 @@ def _process_meeting_async(meeting_id, audio_path, enable_diarization, enable_co
             print(f'Meeting {meeting_id}: 纪要结构化失败，退回旧抽取: {exc}')
             insights = None
 
-        update_progress(75, '正在生成会议摘要（CPU 推理，约需 20~40 秒）...')
+        update_progress(75, '正在生成会议摘要（CPU 推理，约需 1~2 分钟）...')
         # 关键词与主题直接复用上面算好的结果：摘要内部也要用它们，
         # 不传的话会再算一遍（主题分析要跑句向量模型，重复一次多花 1~3 秒）
         summary = generate_summary(full_text, max_length=300,

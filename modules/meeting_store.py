@@ -219,3 +219,114 @@ def delete_meeting_files(meeting):
                 os.remove(path)
             except OSError as exc:
                 print(f'[清理] 无法删除 {path}: {exc}')
+
+
+def _json_value(raw, default):
+    """把数据库里的 JSON 文本安全解析为 Python 对象，失败返回默认值。"""
+    if raw is None:
+        return default
+    try:
+        parsed = json.loads(raw) if isinstance(raw, str) else raw
+    except (TypeError, ValueError):
+        return default
+    return parsed if parsed is not None else default
+
+
+def schedule_summary_refinement(meeting_id):
+    """
+    会议入库后，后台用大模型重写摘要。
+
+    实时会议停止后为了让用户尽快看到结果，摘要先给抽取式快速版（见
+    analysis_pipeline.analyze_audio(defer_summary=True)）；大模型版本
+    （本机 CPU 约 1~2 分钟）在这个后台线程里生成，成功后更新 meeting.summary
+    并重写会议文档。失败则保留抽取式摘要，不影响已有数据。
+    """
+    import threading
+
+    def _worker():
+        try:
+            from app import app as flask_app
+            from database import db as _db
+            from models import ComplianceReport as _Report
+            from models import Meeting as _Meeting
+            from models import Transcription as _Transcription
+        except Exception as exc:
+            print(f'[摘要] 后台优化不可用（无法导入应用上下文）: {exc}')
+            return
+
+        try:
+            with flask_app.app_context():
+                meeting = _Meeting.query.get(meeting_id)
+                if not meeting:
+                    return
+                segments = [t.to_dict() for t in
+                            _Transcription.query.filter_by(meeting_id=meeting_id)
+                            .order_by(_Transcription.start_time).all()]
+                if not segments:
+                    return
+                full_text = ''.join(segment.get('text') or '' for segment in segments)
+                if not full_text.strip():
+                    return
+
+                from modules.text_analyzer import extract_meeting_insights, generate_summary
+
+                keywords = _json_value(getattr(meeting, 'keywords', None), [])
+                topics = _json_value(getattr(meeting, 'topics', None), [])
+                try:
+                    insights = extract_meeting_insights(segments, keywords=keywords)
+                except Exception:
+                    insights = None
+                summary = generate_summary(
+                    full_text,
+                    max_length=300,
+                    keywords=keywords or None,
+                    topics=topics or None,
+                    insights=insights,
+                )
+                if not summary or not summary.strip():
+                    print(f'[摘要] 会议 {meeting_id} 后台摘要无结果，保留抽取式摘要')
+                    return
+                meeting.summary = summary.strip()
+                _db.session.commit()
+
+                # 摘要变了：刷新会议文档（会议纪要 / 会议记录概要等）
+                try:
+                    from modules import minutes_writer
+
+                    report = _Report.query.filter_by(meeting_id=meeting_id).first()
+                    compliance = None
+                    if report:
+                        raw = report.to_dict()
+                        compliance = {
+                            'total_score': raw.get('total_score', 0),
+                            'score_level': raw.get('score_level', ''),
+                            'components': raw.get('detailed_scores') or {},
+                            'missing_points': raw.get('missing_points') or [],
+                            'risk_keywords': raw.get('risk_keywords') or [],
+                            'risk_time_markers': raw.get('risk_time_markers') or [],
+                            'suggestions': raw.get('suggestions') or [],
+                        }
+                    stored = minutes_writer.write_documents(
+                        meeting,
+                        segments,
+                        compliance=compliance,
+                        body=_minutes_body_of(meeting),
+                    )
+                    meeting.documents_dir = stored['directory']
+                    _db.session.commit()
+                    print(f'[摘要] 会议 {meeting_id} 后台摘要已优化并刷新文档')
+                except Exception as exc:
+                    _db.session.rollback()
+                    print(f'[摘要] 会议 {meeting_id} 刷新文档失败（摘要已更新）: {exc}')
+        except Exception as exc:
+            print(f'[摘要] 会议 {meeting_id} 后台摘要优化失败: {exc}')
+            import traceback
+
+            traceback.print_exc()
+
+    try:
+        threading.Thread(target=_worker, daemon=True).start()
+        return True
+    except Exception as exc:
+        print(f'[摘要] 无法启动后台优化线程: {exc}')
+        return False

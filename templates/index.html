@@ -1125,9 +1125,12 @@
             document.getElementById('result-score').textContent =
                 report && report.total_score != null ? report.total_score : '--';
 
-            // 摘要展示
+            // 摘要展示（实时会议停止后先显示抽取式摘要，大模型版后台优化）
             const summaryEl = document.getElementById('summary-detail');
-            summaryEl.innerHTML = `<p style="font-size:14px; line-height:1.8; color:#333;">${data.summary || '暂无摘要'}</p>`;
+            const pendingNote = data.summary_pending
+                ? '<div id="summary-pending-note" style="font-size:12px; color:#999; margin-top:6px;">摘要正在后台用大模型优化，稍后自动更新（本页会自动刷新摘要，也可稍后查看会议）。</div>'
+                : '';
+            summaryEl.innerHTML = `<p id="summary-text" style="font-size:14px; line-height:1.8; color:#333;">${escapeHtml(data.summary || '暂无摘要')}</p>${pendingNote}`;
 
             // 待办事项 / 决议结论（结构化纪要）
             const actionItems = data.action_items || [];
@@ -1328,7 +1331,13 @@
         let realtimeSending = false;
 
         const REALTIME_CHUNK_MS = 500;      // 每 500ms 上传一块音频
-        const REALTIME_STOP_TIMEOUT = 45000; // 停止后等待分析的兜底超时（ms）
+        // 停止后等待分析的兜底超时（ms）：整条分析链路（重转写+说话人分离+
+        // 摘要/合规）实测约 1~2 分钟，旧版只等 45 秒必然误报超时，这里给足 10 分钟
+        const REALTIME_STOP_TIMEOUT = 600000;
+        // 等待超过该秒数时提示「仍在后台进行」，避免用户以为卡死
+        const REALTIME_LONG_WAIT_SECONDS = 45;
+        // 待分析会话暂存：刷新页面后自动接上进度并在完成后显示结果
+        const REALTIME_PENDING_KEY = 'realtimePendingAnalysis';
 
         function resetRealtimeButtons() {
             document.getElementById('realtime-start-btn').disabled = false;
@@ -1588,6 +1597,161 @@
             }
         }
 
+        function setAnalysisProgress(percent, message) {
+            if (typeof percent === 'number' && Number.isFinite(percent)) {
+                const value = Math.max(0, Math.min(100, percent));
+                document.getElementById('analysis-progress-bar').style.width = value + '%';
+                document.getElementById('analysis-progress-percent').textContent = value + '%';
+            }
+            if (message) {
+                document.getElementById('analysis-progress-text').textContent = message;
+            }
+        }
+
+        // 实时会议停止后摘要先给抽取式快速版，大模型版在后台刷新：
+        // 这里每隔 10 秒查一次会议详情，发现摘要变了就自动更新页面（最多 5 分钟）
+        function watchSummaryRefinement(meetingId, initialSummary) {
+            let tries = 0;
+            const timer = setInterval(async () => {
+                tries++;
+                if (tries > 30 || currentMeetingId !== meetingId) {
+                    clearInterval(timer);
+                    return;
+                }
+                try {
+                    const resp = await fetch(`${API_BASE}/meetings/${meetingId}`);
+                    if (!resp.ok) return;
+                    const data = (await resp.json()).data || {};
+                    const text = (data.summary || '').trim();
+                    if (!text || text === (initialSummary || '').trim()) return;
+                    clearInterval(timer);
+                    const textEl = document.getElementById('summary-text');
+                    if (textEl) textEl.textContent = text;
+                    const note = document.getElementById('summary-pending-note');
+                    if (note) note.remove();
+                } catch (e) { /* 忽略单次失败，下次再试 */ }
+            }, 10000);
+        }
+
+        function clearPendingRealtime() {
+            try { sessionStorage.removeItem(REALTIME_PENDING_KEY); } catch (e) { /* 忽略 */ }
+        }
+
+        function readPendingRealtime() {
+            try {
+                const raw = sessionStorage.getItem(REALTIME_PENDING_KEY);
+                return raw ? JSON.parse(raw) : null;
+            } catch (e) {
+                return null;
+            }
+        }
+
+        // 停止后的等待逻辑统一在这里：显示进度与已等待秒数；超过 45 秒提示
+        // 「仍在后台进行」而不是直接判超时；分析完成自动展示结果；页面刷新
+        // 后凭 sessionStorage 里的待分析会话自动恢复等待。
+        function startRealtimePolling(sessionId, startedAt) {
+            if (realtimePollTimer) {
+                clearInterval(realtimePollTimer);
+                realtimePollTimer = null;
+            }
+            const loading = document.getElementById('loading');
+            loading.classList.add('show');
+            if (startedAt === undefined || startedAt === null) {
+                startedAt = Date.now();
+            }
+            let finished = false;
+
+            realtimePollTimer = setInterval(async () => {
+                if (finished) return;
+                const elapsed = Math.max(0, Math.round((Date.now() - startedAt) / 1000));
+                if (Date.now() - startedAt > REALTIME_STOP_TIMEOUT) {
+                    finished = true;
+                    clearInterval(realtimePollTimer);
+                    realtimePollTimer = null;
+                    loading.classList.remove('show');
+                    resetRealtimeButtons();
+                    clearPendingRealtime();
+                    loadMeetingList();
+                    alert('分析等待超过 10 分钟，可能仍在后台进行。\n请查看「历史会议」列表，稍后刷新页面即可看到结果。');
+                    return;
+                }
+                try {
+                    const resp = await fetch(`${API_BASE}/realtime/result/${sessionId}`);
+                    if (resp.status === 404) {
+                        // 结果已过期或服务重启过：结束等待，不再反复请求
+                        finished = true;
+                        clearInterval(realtimePollTimer);
+                        realtimePollTimer = null;
+                        loading.classList.remove('show');
+                        resetRealtimeButtons();
+                        clearPendingRealtime();
+                        return;
+                    }
+                    if (!resp.ok) return;
+                    const data = (await resp.json()).data || {};
+                    let message = data.message || '分析中...';
+                    if (data.status !== 'done' && data.status !== 'failed' && elapsed >= 3) {
+                        message += `（已等待 ${elapsed} 秒）`;
+                    }
+                    if (data.status !== 'done' && data.status !== 'failed'
+                        && elapsed >= REALTIME_LONG_WAIT_SECONDS) {
+                        message += ' —— 摘要大模型在 CPU 上约需 1~2 分钟，仍在后台处理，请稍候；完成后结果会自动显示。';
+                    }
+                    setAnalysisProgress(typeof data.progress === 'number' ? data.progress : undefined, message);
+
+                    if (data.status === 'failed') {
+                        finished = true;
+                        clearInterval(realtimePollTimer);
+                        realtimePollTimer = null;
+                        loading.classList.remove('show');
+                        resetRealtimeButtons();
+                        clearPendingRealtime();
+                        alert('分析失败: ' + (data.message || '未知原因'));
+                        return;
+                    }
+                    if (data.status !== 'done') return;
+
+                    finished = true;
+                    clearInterval(realtimePollTimer);
+                    realtimePollTimer = null;
+                    loading.classList.remove('show');
+                    resetRealtimeButtons();
+                    clearPendingRealtime();
+                    const statusEl = document.getElementById('realtime-status');
+                    if (statusEl) {
+                        statusEl.textContent = '分析完成';
+                        statusEl.style.color = '#52c41a';
+                    }
+
+                    if (data.result) {
+                        renderResult(data.result);
+                        if (data.meeting_id) {
+                            currentMeetingId = data.meeting_id;
+                        }
+                        if (data.meeting_id && data.result.summary_pending) {
+                            watchSummaryRefinement(data.meeting_id, data.result.summary);
+                        }
+                    }
+                    loadMeetingList();
+                } catch (error) {
+                    console.error('查询实时分析结果失败:', error);
+                }
+            }, 2000);
+        }
+
+        function resumePendingRealtime() {
+            const pending = readPendingRealtime();
+            if (!pending || !pending.sessionId) return;
+            const startedAt = pending.startedAt || Date.now();
+            // 超过等待上限的旧记录直接丢弃，不再打扰用户
+            if (Date.now() - startedAt > REALTIME_STOP_TIMEOUT) {
+                clearPendingRealtime();
+                return;
+            }
+            setAnalysisProgress(0, '正在恢复上次实时转写的分析进度...');
+            startRealtimePolling(pending.sessionId, startedAt);
+        }
+
         async function stopRealtime() {
             const sessionId = realtimeSessionId;
             // 先停止采集，避免停止后残余音频继续上传
@@ -1607,9 +1771,7 @@
 
             const loading = document.getElementById('loading');
             loading.classList.add('show');
-            document.getElementById('analysis-progress-bar').style.width = '0%';
-            document.getElementById('analysis-progress-text').textContent = '准备分析...';
-            document.getElementById('analysis-progress-percent').textContent = '0%';
+            setAnalysisProgress(0, '准备分析...');
 
             try {
                 const response = await fetch(`${API_BASE}/realtime/stop`, {
@@ -1628,62 +1790,12 @@
                 return;
             }
 
-            // 轮询分析进度与最终结果
-            const deadline = Date.now() + REALTIME_STOP_TIMEOUT;
-            realtimePollTimer = setInterval(async () => {
-                if (Date.now() > deadline) {
-                    clearInterval(realtimePollTimer);
-                    realtimePollTimer = null;
-                    loading.classList.remove('show');
-                    resetRealtimeButtons();
-                    alert('分析超时，请稍后在「历史会议」中查看结果。');
-                    return;
-                }
-                try {
-                    const resp = await fetch(`${API_BASE}/realtime/result/${sessionId}`);
-                    if (!resp.ok) {
-                        return;
-                    }
-                    const data = (await resp.json()).data || {};
-                    if (typeof data.progress === 'number') {
-                        document.getElementById('analysis-progress-bar').style.width =
-                            Math.max(0, data.progress) + '%';
-                        document.getElementById('analysis-progress-percent').textContent =
-                            Math.max(0, data.progress) + '%';
-                    }
-                    if (data.message) {
-                        document.getElementById('analysis-progress-text').textContent = data.message;
-                    }
-
-                    if (data.status === 'failed') {
-                        clearInterval(realtimePollTimer);
-                        realtimePollTimer = null;
-                        loading.classList.remove('show');
-                        resetRealtimeButtons();
-                        alert('分析失败: ' + (data.message || '未知原因'));
-                        return;
-                    }
-                    if (data.status !== 'done') {
-                        return;
-                    }
-
-                    clearInterval(realtimePollTimer);
-                    realtimePollTimer = null;
-                    loading.classList.remove('show');
-                    resetRealtimeButtons();
-
-                    if (data.result) {
-                        document.getElementById('result-section').style.display = 'block';
-                        renderResult(data.result);
-                        loadMeetingList();
-                        if (data.meeting_id) {
-                            currentMeetingId = data.meeting_id;
-                        }
-                    }
-                } catch (error) {
-                    console.error('查询实时分析结果失败:', error);
-                }
-            }, 2000);
+            const startedAt = Date.now();
+            try {
+                sessionStorage.setItem(REALTIME_PENDING_KEY,
+                    JSON.stringify({ sessionId: sessionId, startedAt: startedAt }));
+            } catch (e) { /* 隐私模式等场景忽略 */ }
+            startRealtimePolling(sessionId, startedAt);
         }
 
         // 页面关闭时通知后端清理临时会话与音频
@@ -2417,8 +2529,11 @@
             output.innerHTML = '<span style="color:#999;">点击"开始实时转写"，系统将实时把语音转写为文字...<br>点击"麦克风测试"可检验麦克风是否能正常录音</span>';
         }
 
-        // 页面加载时自动刷新麦克风列表
-        document.addEventListener('DOMContentLoaded', refreshMicList);
+        // 页面加载：刷新麦克风列表；如果上次停止的实时分析还在后台跑，自动接上等待
+        document.addEventListener('DOMContentLoaded', () => {
+            refreshMicList();
+            resumePendingRealtime();
+        });
 
         function exportMeetingReport(meetingId) {
             window.open(`${API_BASE}/reports/meeting-summary/${meetingId}`, '_blank');

@@ -698,6 +698,7 @@ def register_socketio_events(socketio):
                         progress_callback=progress,
                         enable_diarization=True,
                         hotwords=transcriber.hotwords,
+                        defer_summary=True,
                     )
 
                     if analysis:
@@ -708,6 +709,14 @@ def register_socketio_events(socketio):
 
                     meeting_id = _persist(None, sid, transcriber, result,
                                           audio_file_path, app=flask_app)
+
+                    if meeting_id and analysis and analysis.get('summary_pending'):
+                        try:
+                            from modules import meeting_store
+
+                            meeting_store.schedule_summary_refinement(meeting_id)
+                        except Exception as exc:
+                            print(f'[实时转写] 排入后台摘要优化失败（保留抽取式摘要）: {exc}')
 
                 if meeting_id:
                     result['meeting_id'] = meeting_id

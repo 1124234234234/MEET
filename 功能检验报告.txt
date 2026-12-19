@@ -410,14 +410,20 @@ bge-small-zh-v1.5 句向量余弦相似度；与关键词命中（权重 10 分�
 测试总览：
   tests/test_voice_pipeline.py       53/53 通过
   tests/test_realtime_accuracy.py     6/6  通过
-  tests/test_speaker_recognition.py  15/15 通过（另 2 项真实通话为可选样本）
+  tests/test_speaker_recognition.py  18/18 通过（另 2 项真实通话为可选样本）
   tests/test_meeting_documents.py    74/74 通过
   tests/test_realtime_http.py        24/24 通过
   tests/test_realtime.py             17/17 通过
   tests/test_audio_preprocessor.py    7/7  通过
   tests/test_text_analyzer.py         4/4  通过
   tests/test_compliance.py            4/4  通过
-  （全部 9 个测试文件 100% 通过；一次完整运行约 15 分钟）
+  tests/test_minutes_quality.py      44/44 通过
+  tests/test_data_retention.py       10/10 通过
+  tests/test_periodic_report.py      12/12 通过
+  tests/test_topic_drift.py           7/7  通过
+  tests/test_realtime_segmentation.py 13/13 通过
+  tests/test_summary_refinement.py    5/5  通过
+  （全部 15 个测试文件 100% 通过；一次完整运行约 15 分钟）
 
 
 五、检验结论
@@ -667,6 +673,22 @@ bge-small-zh-v1.5 句向量余弦相似度；与关键词命中（权重 10 分�
        与整段重识别同量级，在后台正式分析中执行；实时刷新用 MFCC 不受影响。
      - 部署：tools/download_models.py 增加 speaker 组（--only speaker，约 28MB），
        模型包增加 models/speaker/ 目录。
+
+55. **实时转写停止后的超时/无反馈修复 + 准确率评估**（2026-12-19）：
+     - 修复「停止后 45 秒报分析超时、后台仍在跑、刷新即丢结果」：
+       * 结果先出：摘要改用抽取式快速版（秒级），Qwen 摘要与纪要改写后台完成
+         并刷新文档（analyze_audio defer_summary + schedule_summary_refinement）；
+       * 前端等待上限 10 分钟、显示已等待秒数，45 秒后提示“仍在后台处理”；
+         待分析会话写入 sessionStorage，刷新自动恢复；摘要优化完成后自动刷新；
+       * 进度文案据实改为“约需 1~2 分钟”。
+     - 端到端实测（真实 64.8 秒录音）：结果就绪 108 秒 → **23.0 秒**；后台摘要
+       约 95 秒完成并刷新；test_realtime_http.py 24/24、
+       test_summary_refinement.py 5/5（新增）。
+     - 准确率评估：预处理开关差异很小；标准 paraformer 热词不生效；
+       SenseVoiceSmall 实测 CER 4.55%/31.51%（差于现有 4.04%/4.79%），未采用；
+       识别单元合并间隔对真实录音无影响。结论：现有 paraformer-large 为本地
+       候选最优，错字主因是远场拾音与口语，建议近讲麦克风；本次保证用户能
+       及时看到「整段重转写」的最终结果（优于实时中间文本）。
 
 备注：视频/图像识别（参会人数视频统计、拍照签到、活体检测）不属于语音侧范围，
       本报告未做检验。

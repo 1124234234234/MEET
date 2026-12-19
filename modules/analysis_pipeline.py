@@ -44,6 +44,7 @@ def analyze_audio(
     hotwords=None,
     asr_engine_prefer=None,
     detected_language=None,
+    defer_summary=False,
 ):
     """
     对音频文件执行完整分析。
@@ -59,6 +60,9 @@ def analyze_audio(
         enable_diarization: 是否执行说话人分离
         hotwords: 热词表（行业词汇），用于提升专有名词识别率
         asr_engine_prefer: 'auto' / 'funasr' / 'whisper'
+        defer_summary: 为 True 时先用抽取式摘要立即返回，大模型摘要由调用方在
+            后台刷新（实时会议停止场景：大模型 CPU 推理要 1~2 分钟，不该让
+            用户对着进度条干等）
 
     Returns:
         分析结果字典；失败返回 None。
@@ -79,6 +83,7 @@ def analyze_audio(
         started = time.time()
         segments = None
         minutes_body = None
+        summary_pending = False
 
         # ---------- 1. 识别 ----------
         if transcription_text:
@@ -187,14 +192,23 @@ def analyze_audio(
             insights = None
         _stage('纪要结构化', stage_started)
 
-        # 摘要这一步在 CPU 上要十几到几十秒（faster 的精度加载方式见
+        # 摘要这一步在 CPU 上要 1~2 分钟（faster 的精度加载方式见
         # text_analyzer.QWEN_LOAD_DTYPE 的说明），进度里直接说清楚，
         # 免得用户以为卡住了。
-        _update(progress_callback, 75, '正在生成会议摘要（CPU 推理，约需 20~40 秒）...')
         stage_started = time.time()
-        # 关键词与主题直接复用上面算好的结果（否则内部会再算一遍）
-        summary = generate_summary(full_text, max_length=300, language=language,
-                                   keywords=keywords, topics=topics, insights=insights)
+        if defer_summary:
+            # 实时会议停止后先把结果给用户：摘要先用抽取式（秒级完成），
+            # 大模型版本由 meeting_store.schedule_summary_refinement 在后台刷新
+            _update(progress_callback, 75, '正在生成会议摘要（抽取式快速版，稍后后台优化）...')
+            summary = generate_summary(full_text, max_length=300, language=language,
+                                       keywords=keywords, topics=topics, insights=insights,
+                                       use_model=False)
+            summary_pending = True
+        else:
+            _update(progress_callback, 75, '正在生成会议摘要（CPU 推理，约需 1~2 分钟）...')
+            # 关键词与主题直接复用上面算好的结果（否则内部会再算一遍）
+            summary = generate_summary(full_text, max_length=300, language=language,
+                                       keywords=keywords, topics=topics, insights=insights)
         _stage('会议摘要', stage_started)
 
         _update(progress_callback, 80, '正在提取待办事项与决议...')
@@ -262,6 +276,7 @@ def analyze_audio(
             'keywords': keywords,
             'topics': topics,
             'summary': summary,
+            'summary_pending': summary_pending,
             'sentiment': sentiment,
             'action_items': action_items,
             'decisions': decisions,
@@ -284,7 +299,8 @@ def analyze_audio(
 
 def analyze_recorded_audio(audio_path, language='zh', knowledge_items=None,
                            score_weights=None, progress_callback=None,
-                           enable_diarization=True, hotwords=None):
+                           enable_diarization=True, hotwords=None,
+                           defer_summary=False):
     """对已录制音频做完整分析（实时转写停止后调用）。"""
     return analyze_audio(
         audio_path,
@@ -294,4 +310,5 @@ def analyze_recorded_audio(audio_path, language='zh', knowledge_items=None,
         progress_callback=progress_callback,
         enable_diarization=enable_diarization,
         hotwords=hotwords,
+        defer_summary=defer_summary,
     )

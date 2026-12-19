@@ -440,7 +440,7 @@ python reanalyze_minutes.py --dry-run         # 先看会变多少，不写库
 ## 八、测试
 
 ```bash
-python tests/run_all_tests.py                  # 全部测试（14 个文件，约 15 分钟）
+python tests/run_all_tests.py                  # 全部测试（15 个文件，约 15 分钟）
 python tests/run_all_tests.py --with-text-models  # 连大模型摘要一起测（更吃内存）
 python tests/run_all_tests.py --quick          # 只跑语音链路与实时转写
 python tests/test_minutes_quality.py           # 纪要结构/待办/决议/数字校验（不加载模型）
@@ -448,6 +448,7 @@ python tests/test_data_retention.py            # 会议数据保存周期清理�
 python tests/test_periodic_report.py           # 日报/周报/月报分桶与统计（不加载模型）
 python tests/test_topic_drift.py               # 合规“偏离主题”语义检测（假模型，不加载模型）
 python tests/test_realtime_segmentation.py     # 实时转写分段/时延参数（不加载模型）
+python tests/test_summary_refinement.py        # 实时会议后台摘要优化（不加载模型）
 python tests/test_voice_pipeline.py            # 语音链路量化评测（含 CER / 混淆率）
 python tests/test_voice_pipeline.py --quick     # 跳过需要加载模型的重型用例
 python tests/test_realtime_accuracy.py         # 实时链路 CER（按浏览器分块回放音频）
@@ -515,6 +516,11 @@ python tests/make_ground_truth_audio.py        # 重新生成带标注的测试�
   同声线变调音频由音高二次判断兜底。人数上限可用 `SPEAKER_MAX_SPEAKERS` 调整
   （默认 6 人）。实时转写的增量说话人标注用 MFCC 快速刷新，会议结束后的
   正式分析用 CAM++ 重跑，以最终结果为准。
+- **实时转写停止后的分析**：点击停止后先返回完整分析结果（重转写 + CAM++ 说话人
+  分离 + 合规检查，实测约 20~30 秒），其中摘要是抽取式快速版；大模型摘要
+  （CPU 约 1~2 分钟）与纪要改写随后在后台完成并自动刷新页面摘要与会议文档。
+  页面等待上限 10 分钟、显示已等待秒数，超过 45 秒会提示“仍在后台处理”；
+  中途刷新页面会自动接上进度并展示结果，不会再把正在进行的分析判成“超时”。
 - **实时转写速度/精准度可调**：`REALTIME_SILENCE_SECONDS`（静音断句时长）、
   `REALTIME_FIRST_UNIT_SECONDS`（首句识别单元，默认 4 秒，越小首句越快）、
   `REALTIME_TARGET_UNIT_SECONDS`（后续识别单元，默认 6 秒）、
