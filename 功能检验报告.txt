@@ -631,5 +631,17 @@ bge-small-zh-v1.5 句向量余弦相似度；与关键词命中（权重 10 分�
      测试：test_topic_drift.py 7/7，test_compliance.py 4/4 回归通过；
      全量测试文件增至 13 个。
 
+52. **实时转写速度/分段改进**（2026-12-19）：
+     - 首句时延：第一段话用更短的识别单元（REALTIME_FIRST_UNIT_SECONDS，默认 4 秒），
+       后续回到 6 秒软目标；
+     - 分段精准：硬上限（15 秒）到点时优先在真实停顿处切（min_pause/min_tail 可调），
+       缓冲里没有停顿时才整块强制识别，减少连续发言被句中切开；
+     - 速度：实时说话人标注刷新间隔在 10 分钟后随时长放大（封顶 120 秒），
+       1 小时会议重算次数大幅下降；
+     - 全部参数可通过 REALTIME_* 环境变量按现场速度/精准度要求调整。
+     验证：test_realtime_segmentation.py 13/13；真实模型回放 gt_meeting CER=6.06%、
+     gt_2spk CER=2.05%（目标 <10%）；test_realtime_accuracy.py 6/6；
+     test_realtime.py 17/17；test_realtime_http.py 24/24。全量测试文件 14 个。
+
 备注：视频/图像识别（参会人数视频统计、拍照签到、活体检测）不属于语音侧范围，
       本报告未做检验。

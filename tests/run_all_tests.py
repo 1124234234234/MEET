@@ -206,6 +206,7 @@ def main():
 
     plans = [('test_minutes_quality.py', 300), ('test_data_retention.py', 300),
              ('test_periodic_report.py', 300), ('test_topic_drift.py', 300),
+             ('test_realtime_segmentation.py', 300),
              ('test_voice_pipeline.py', 2400), ('test_realtime_accuracy.py', 1800),
              ('test_speaker_recognition.py', 1800), ('test_meeting_documents.py', 900),
              ('test_realtime_http.py', 1800), ('test_realtime.py', 1800)]

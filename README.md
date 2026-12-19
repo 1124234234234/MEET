@@ -440,13 +440,14 @@ python reanalyze_minutes.py --dry-run         # 先看会变多少，不写库
 ## 八、测试
 
 ```bash
-python tests/run_all_tests.py                  # 全部测试（13 个文件，约 15 分钟）
+python tests/run_all_tests.py                  # 全部测试（14 个文件，约 15 分钟）
 python tests/run_all_tests.py --with-text-models  # 连大模型摘要一起测（更吃内存）
 python tests/run_all_tests.py --quick          # 只跑语音链路与实时转写
 python tests/test_minutes_quality.py           # 纪要结构/待办/决议/数字校验（不加载模型）
 python tests/test_data_retention.py            # 会议数据保存周期清理（不加载模型）
 python tests/test_periodic_report.py           # 日报/周报/月报分桶与统计（不加载模型）
 python tests/test_topic_drift.py               # 合规“偏离主题”语义检测（假模型，不加载模型）
+python tests/test_realtime_segmentation.py     # 实时转写分段/时延参数（不加载模型）
 python tests/test_voice_pipeline.py            # 语音链路量化评测（含 CER / 混淆率）
 python tests/test_voice_pipeline.py --quick     # 跳过需要加载模型的重型用例
 python tests/test_realtime_accuracy.py         # 实时链路 CER（按浏览器分块回放音频）
@@ -508,6 +509,13 @@ python tests/make_ground_truth_audio.py        # 重新生成带标注的测试�
 
 ## 十、说明
 
+- **实时转写速度/精准度可调**：`REALTIME_SILENCE_SECONDS`（静音断句时长）、
+  `REALTIME_FIRST_UNIT_SECONDS`（首句识别单元，默认 4 秒，越小首句越快）、
+  `REALTIME_TARGET_UNIT_SECONDS`（后续识别单元，默认 6 秒）、
+  `REALTIME_MAX_UNIT_SECONDS`（硬上限，默认 15 秒，到点优先在停顿处切）、
+  `REALTIME_MIN_TAIL_SECONDS` / `REALTIME_MIN_PAUSE_SECONDS`（停顿切分参数）、
+  `REALTIME_SPEAKER_REFRESH_SECONDS`（实时说话人标注刷新间隔，长会议自动放大到
+  最长 120 秒）。追求速度调小，追求长句准确调大；默认值已按实测平衡。
 - **数据保存周期**：设置环境变量 `DATA_RETENTION_DAYS=N`（0/负数 = 永久保存）后，
   运行 `python prune_meetings.py --days N` 清理超过 N 天的会议——数据库里的会议/转写/
   合规报告记录，以及 `records/` 纪要目录、`uploads/` 原始与预处理音频；支持

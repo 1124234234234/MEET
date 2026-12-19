@@ -8,6 +8,13 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 def _csv_env(name):
     return [value.strip() for value in os.environ.get(name, '').split(',') if value.strip()]
 
+
+def _env_float(name, default):
+    try:
+        return float(os.environ.get(name, '') or default)
+    except (TypeError, ValueError):
+        return float(default)
+
 class Config:
     SECRET_KEY = os.environ.get('SECRET_KEY') or secrets.token_urlsafe(32)
     
@@ -36,6 +43,22 @@ class Config:
     # 会议数据保存周期（天）：超过该天数的会议记录、转写、音频与纪要文件将被清理。
     # 0 或负数 = 永久保存（默认）。用 prune_meetings.py 执行清理，支持 --dry-run。
     DATA_RETENTION_DAYS = int(os.environ.get('DATA_RETENTION_DAYS', '0') or 0)
+
+    # 实时转写参数（秒），可按现场对“速度/精准度”的要求调整：
+    #   REALTIME_SILENCE_SECONDS        静音多久视为一句话说完（越大分句越长、越慢）
+    #   REALTIME_FIRST_UNIT_SECONDS     第一段话的软目标（首句时延，小=快、上下文短）
+    #   REALTIME_TARGET_UNIT_SECONDS    后续识别单元的软目标（在停顿处切）
+    #   REALTIME_MAX_UNIT_SECONDS       识别单元硬上限（连续说话到此时必须出结果）
+    #   REALTIME_MIN_TAIL_SECONDS       停顿切分时留给下一轮的最短尾块
+    #   REALTIME_MIN_PAUSE_SECONDS      可用来切分的停顿下限
+    #   REALTIME_SPEAKER_REFRESH_SECONDS 实时说话人标注的基础刷新间隔
+    REALTIME_SILENCE_SECONDS = _env_float('REALTIME_SILENCE_SECONDS', 0.6)
+    REALTIME_FIRST_UNIT_SECONDS = _env_float('REALTIME_FIRST_UNIT_SECONDS', 4.0)
+    REALTIME_TARGET_UNIT_SECONDS = _env_float('REALTIME_TARGET_UNIT_SECONDS', 6.0)
+    REALTIME_MAX_UNIT_SECONDS = _env_float('REALTIME_MAX_UNIT_SECONDS', 15.0)
+    REALTIME_MIN_TAIL_SECONDS = _env_float('REALTIME_MIN_TAIL_SECONDS', 1.5)
+    REALTIME_MIN_PAUSE_SECONDS = _env_float('REALTIME_MIN_PAUSE_SECONDS', 0.25)
+    REALTIME_SPEAKER_REFRESH_SECONDS = _env_float('REALTIME_SPEAKER_REFRESH_SECONDS', 15.0)
 
     # ASR 热词（行业词汇增强）：空格分隔，会与知识库关键词合并后交给识别引擎，
     # 同时注册进 jieba 词典（避免「中国人寿」被切成「中国」+「人寿」）。

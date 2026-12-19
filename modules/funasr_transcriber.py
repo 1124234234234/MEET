@@ -74,9 +74,10 @@ SPEAKER_REFRESH_SECONDS = 15.0
 SPEAKER_MIN_SECONDS = 8.0
 
 
-def _pick_cut_seconds(regions, duration):
+def _pick_cut_seconds(regions, duration, min_pause=MIN_PAUSE_SECONDS,
+                      min_tail=MIN_TAIL_SECONDS):
     """
-    在停顿处挑一个切点：尽量靠后，但要给下一轮留够至少 MIN_TAIL_SECONDS。
+    在停顿处挑一个切点：尽量靠后，但要给下一轮留够至少 min_tail 秒。
 
     只选「两段语音之间确实有停顿」的位置，绝不从一句话中间切开 ——
     切开处的字会被两个单元各识别半截，既丢字又前后串词（实测这是
@@ -86,9 +87,22 @@ def _pick_cut_seconds(regions, duration):
     for index in range(len(regions) - 1):
         end = regions[index][1]
         pause = regions[index + 1][0] - end
-        if pause >= MIN_PAUSE_SECONDS and end <= duration - MIN_TAIL_SECONDS:
+        if pause >= min_pause and end <= duration - min_tail:
             cut = end
     return cut
+
+
+def _speaker_refresh_interval(recorded_seconds, base_seconds):
+    """
+    实时说话人标注的刷新间隔随录音时长自适应增长。
+
+    刷新要对「已经录到的全部音频」重算一次声纹，录音越长单次越贵（近似 O(n)），
+    固定 15 秒会在长会议里越刷越频繁。10 分钟之后间隔放大为 min(120s, 时长/10)：
+    1 小时会议每 2 分钟刷一次，现场观感不变、总计算量大幅下降。
+    """
+    if recorded_seconds <= 300:
+        return base_seconds
+    return max(base_seconds, min(120.0, recorded_seconds / 10))
 
 
 class FunASRRealtimeTranscriber:
@@ -111,6 +125,27 @@ class FunASRRealtimeTranscriber:
         # 这里按真实采样率累积，识别时由引擎内部重采样到 16k。
         self.sr = int(sample_rate or DEFAULT_SR)
 
+        # 实时参数：默认取 config 的环境变量配置（见 Config.REALTIME_*），
+        # 配置读不到时退回模块常量，保证离线/测试路径也能直接实例化。
+        self.silence_seconds = SILENCE_SECONDS
+        self.first_unit_seconds = TARGET_UNIT_SECONDS
+        self.target_unit_seconds = TARGET_UNIT_SECONDS
+        self.max_unit_seconds = MAX_UNIT_SECONDS
+        self.min_tail_seconds = MIN_TAIL_SECONDS
+        self.min_pause_seconds = MIN_PAUSE_SECONDS
+        self.speaker_refresh_seconds_base = SPEAKER_REFRESH_SECONDS
+        try:
+            from config import Config
+            self.silence_seconds = float(Config.REALTIME_SILENCE_SECONDS)
+            self.first_unit_seconds = float(Config.REALTIME_FIRST_UNIT_SECONDS)
+            self.target_unit_seconds = float(Config.REALTIME_TARGET_UNIT_SECONDS)
+            self.max_unit_seconds = float(Config.REALTIME_MAX_UNIT_SECONDS)
+            self.min_tail_seconds = float(Config.REALTIME_MIN_TAIL_SECONDS)
+            self.min_pause_seconds = float(Config.REALTIME_MIN_PAUSE_SECONDS)
+            self.speaker_refresh_seconds_base = float(Config.REALTIME_SPEAKER_REFRESH_SECONDS)
+        except Exception as exc:
+            print(f'[实时转写] 读取实时参数失败，使用默认值: {exc}')
+
         self.silence_samples = 0
         self.is_speaking = False
         self.transcription_history = []
@@ -118,6 +153,8 @@ class FunASRRealtimeTranscriber:
         self.compliance_history = []
         # 已提交识别的时间偏移，按「实际音频长度」推进，避免时间戳漂移
         self.committed_seconds = 0.0
+        # 本会话尚未产出第一段结果：第一段话用更短的软目标，缩短首句时延
+        self.first_result_pending = True
         # 近期块能量（用于自适应静音阈值，见 _silence_threshold）
         self.level_history = []
         # 上次在软目标处寻找切点时的缓冲长度
@@ -125,6 +162,12 @@ class FunASRRealtimeTranscriber:
         # 说话人标注（实时增量）：已刷新到的音频长度、当前刷新出的说话人分段
         self.speaker_refresh_seconds = 0.0
         self.speaker_segments = []
+
+    def _current_target_seconds(self):
+        """当前识别单元的软目标：第一段话用更短的单元，尽快给用户首句结果。"""
+        if self.first_result_pending:
+            return self.first_unit_seconds
+        return self.target_unit_seconds
 
     # ---------- 说话人（实时增量标注） ----------
 
@@ -143,7 +186,8 @@ class FunASRRealtimeTranscriber:
         if not self.transcription_history or not self.all_audio_data:
             return False
         recorded = sum(len(chunk) for chunk in self.all_audio_data) / self.sr
-        if not force and recorded - self.speaker_refresh_seconds < SPEAKER_REFRESH_SECONDS:
+        interval = _speaker_refresh_interval(recorded, self.speaker_refresh_seconds_base)
+        if not force and recorded - self.speaker_refresh_seconds < interval:
             return False
         if not force and recorded < SPEAKER_MIN_SECONDS:
             return False
@@ -224,13 +268,13 @@ class FunASRRealtimeTranscriber:
 
             buffered_seconds = sum(len(chunk) for chunk in self.buffer) / self.sr
             reason = None
-            if self.is_speaking and self.silence_samples >= SILENCE_SECONDS * self.sr:
+            if self.is_speaking and self.silence_samples >= self.silence_seconds * self.sr:
                 # 一段话说完：立刻送识别
                 reason = 'silence'
-            elif buffered_seconds >= MAX_UNIT_SECONDS:
-                # 连续说话到达硬上限：必须出结果
+            elif buffered_seconds >= self.max_unit_seconds:
+                # 连续说话到达硬上限：必须出结果（切点尽量落在停顿处，见 _process_buffer）
                 reason = 'max_unit'
-            elif (buffered_seconds >= TARGET_UNIT_SECONDS
+            elif (buffered_seconds >= self._current_target_seconds()
                   and buffered_seconds - self.last_target_check >= TARGET_CHECK_INTERVAL_SECONDS):
                 # 够长了：试着在停顿处切一段，切不了就继续攒（见 _process_buffer）
                 reason = 'target'
@@ -285,10 +329,18 @@ class FunASRRealtimeTranscriber:
 
         cut = None
         if reason == 'target':
-            cut = _pick_cut_seconds(regions, duration)
+            cut = _pick_cut_seconds(regions, duration,
+                                    min_pause=self.min_pause_seconds,
+                                    min_tail=self.min_tail_seconds)
             if cut is None:
                 # 还没到硬上限，且当前没有可用的停顿切点：等更多音频
                 return None
+        elif reason == 'max_unit':
+            # 硬上限到了也要尽量在停顿处切，避免从一句话中间切开；
+            # 缓冲里确实没有任何停顿时才整块强制送识别（旧行为）。
+            cut = _pick_cut_seconds(regions, duration,
+                                    min_pause=self.min_pause_seconds,
+                                    min_tail=self.min_tail_seconds)
 
         head = audio if cut is None else audio[:int(round(cut * self.sr))]
         tail = None if cut is None else audio[int(round(cut * self.sr)):]
@@ -311,6 +363,10 @@ class FunASRRealtimeTranscriber:
 
         for segment in segments:
             self.transcription_history.append(segment)
+
+        # 首段话已出结果：后续识别单元回到常规软目标
+        if segments:
+            self.first_result_pending = False
 
         # 说话人标注（增量）：按间隔对已录音频重跑一次分离，刷新全部分句的说话人。
         # 这样录制过程中就能看到谁在说，而不是一律显示 SPEAKER_00。
