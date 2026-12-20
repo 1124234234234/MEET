@@ -690,7 +690,8 @@
 
         function escapeHtml(text) {
             return String(text === undefined || text === null ? '' : text)
-                .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+                .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
         }
 
         // 待办/决议现在是结构化对象（含负责人/时间/说话人）；兼容旧的字符串条目。
@@ -1104,7 +1105,7 @@
             renderResult(data);
             // 上传分析也先给快速摘要，大模型版在后台生成：摘要待优化时自动轮询刷新
             if (data.summary_pending) {
-                watchSummaryRefinement(meetingId, data.summary);
+                watchSummaryRefinement(meetingId);
             }
         }
 
@@ -1130,12 +1131,16 @@
             document.getElementById('result-score').textContent =
                 report && report.total_score != null ? report.total_score : '--';
 
-            // 摘要展示（实时会议停止后先显示抽取式摘要，大模型版后台优化）
+            // 摘要展示：后台大模型还在生成时，只显示「正在生成」占位，不再把抽取式
+            // 快速版当作最终梗概展示 —— 那只是兜底文本（「本次会议围绕…展开讨论，
+            // 涉及…等核心内容」），用户会误以为纪要退化了。完成后占位自动替换为正式梗概。
             const summaryEl = document.getElementById('summary-detail');
-            const pendingNote = data.summary_pending
-                ? '<div id="summary-pending-note" style="font-size:12px; color:#999; margin-top:6px;">摘要正在后台用大模型优化，稍后自动更新（本页会自动刷新摘要，也可稍后查看会议）。</div>'
-                : '';
-            summaryEl.innerHTML = `<p id="summary-text" style="font-size:14px; line-height:1.8; color:#333;">${escapeHtml(data.summary || '暂无摘要')}</p>${pendingNote}`;
+            resultMeetingId = String(currentMeetingId == null ? '' : currentMeetingId);
+            if (data.summary_pending) {
+                summaryEl.innerHTML = `<p id="summary-text" style="font-size:14px; line-height:1.8; color:#999;">⏳ 会议梗概正在生成（大模型归纳，约 1~2 分钟），完成后自动显示…</p><div id="summary-pending-note" style="font-size:12px; color:#999; margin-top:6px;">生成期间可先查看转写内容、会议纪要与合规结果；本页会自动刷新梗概，无需重新上传。</div>`;
+            } else {
+                summaryEl.innerHTML = `<p id="summary-text" style="font-size:14px; line-height:1.8; color:#333;">${escapeHtml(data.summary || '暂无摘要')}</p>`;
+            }
 
             // 待办事项 / 决议结论（结构化纪要）
             const actionItems = data.action_items || [];
@@ -1266,13 +1271,17 @@
                     riskMarkersHtml = `
                         <div style="margin-top:12px; background:#fff1f0; padding:12px; border-radius:8px; border-left:4px solid #ff4d4f;">
                             <div style="font-weight:600; color:#ff4d4f; margin-bottom:8px;">⚠️ 风险内容时间节点（点击查看详情）</div>
-                            ${riskMarkers.map(r => `
-                                <div style="padding:8px; margin:4px 0; background:#fff; border-radius:4px; cursor:pointer;" onclick="alert('时间: ${r.start_time}秒 - ${r.end_time}秒\\n内容: ${r.text}\\n严重程度: ${r.severity}')">
-                                    <span style="color:#ff4d4f; font-weight:600;">${r.keyword}</span>
-                                    <span style="color:#999; margin-left:8px;">[${formatTime(r.start_time)} - ${formatTime(r.end_time)}]</span>
+                            ${riskMarkers.map(r => {
+                                // 文本放进 data-* 属性并转义，避免转写内容里的引号破坏内联 alert 脚本
+                                const alertText = '时间: ' + r.start_time + '秒 - ' + r.end_time + '秒；内容: ' + (r.text || '') + '；严重程度: ' + (r.severity || '');
+                                return `
+                                <div style="padding:8px; margin:4px 0; background:#fff; border-radius:4px; cursor:pointer;" onclick="alert(this.dataset.alert)" data-alert="${escapeHtml(alertText)}">
+                                    <span style="color:#ff4d4f; font-weight:600;">${escapeHtml(r.keyword)}</span>
+                                    <span style="color:#999; margin-left:8px;">[${escapeHtml(formatTime(r.start_time))} - ${escapeHtml(formatTime(r.end_time))}]</span>
                                     <span style="margin-left:8px; padding:2px 6px; border-radius:4px; font-size:12px; background:${r.severity === 'high' ? '#ff4d4f' : r.severity === 'medium' ? '#faad14' : '#999'}; color:#fff;">${r.severity === 'high' ? '高' : r.severity === 'medium' ? '中' : '低'}</span>
+                                    ${r.advisory ? '<span style="margin-left:6px; padding:2px 6px; border-radius:4px; font-size:12px; background:#fff7e6; color:#d48806; border:1px solid #ffd591;">提示 · 不扣分</span>' : ''}
                                 </div>
-                            `).join('')}
+                            `; }).join('')}
                         </div>
                     `;
                 }
@@ -1285,9 +1294,9 @@
                             <div style="font-weight:600; color:#52c41a; margin-bottom:8px;">✓ 已覆盖要点时间节点</div>
                             ${pointMarkers.map(p => `
                                 <div style="padding:8px; margin:4px 0; background:#fff; border-radius:4px;">
-                                    <span style="color:#52c41a; font-weight:600;">${p.point}</span>
-                                    <span style="color:#999; margin-left:8px;">[${formatTime(p.start_time)} - ${formatTime(p.end_time)}]</span>
-                                    <div style="font-size:12px; color:#666; margin-top:4px;">来源: ${p.source}</div>
+                                    <span style="color:#52c41a; font-weight:600;">${escapeHtml(p.point)}</span>
+                                    <span style="color:#999; margin-left:8px;">[${escapeHtml(formatTime(p.start_time))} - ${escapeHtml(formatTime(p.end_time))}]</span>
+                                    <div style="font-size:12px; color:#666; margin-top:4px;">来源: ${escapeHtml(p.source)}</div>
                                 </div>
                             `).join('')}
                         </div>
@@ -1613,29 +1622,56 @@
             }
         }
 
-        // 实时会议停止后摘要先给抽取式快速版，大模型版在后台刷新：
-        // 这里每隔 10 秒查一次会议详情，发现摘要变了就自动更新页面（最多 5 分钟）
-        function watchSummaryRefinement(meetingId, initialSummary) {
+        // 会议梗概在后台大模型生成期间，结果区只显示占位；这里每 8 秒查一次会议详情，
+        // 直到 summary_pending 变为 false（后端生成结束/失败兜底），把占位替换为正式
+        // 梗概。结果区（renderResult）与历史弹窗（viewMeeting）各自独立更新，不会把
+        // A 会议的梗概写到 B 会议的界面上；最多轮询约 6 分钟，失败可重新打开该会议继续。
+        let summaryWatchTimer = null;
+        let resultMeetingId = null;   // 结果区当前展示的会议 id（由 renderResult 设置）
+        let modalMeetingId = null;    // 历史弹窗当前展示的会议 id（由 viewMeeting 设置）
+        function watchSummaryRefinement(meetingId) {
+            const mid = String(meetingId);
+            if (summaryWatchTimer) clearInterval(summaryWatchTimer);
             let tries = 0;
             const timer = setInterval(async () => {
                 tries++;
-                if (tries > 30 || currentMeetingId !== meetingId) {
+                const modalOpen = document.getElementById('detail-modal').classList.contains('show');
+                const shownInResult = resultMeetingId === mid;
+                const shownInModal = modalOpen && modalMeetingId === mid;
+                if (tries > 45 || (!shownInResult && !shownInModal)) {
                     clearInterval(timer);
+                    if (summaryWatchTimer === timer) summaryWatchTimer = null;
                     return;
                 }
                 try {
                     const resp = await fetch(`${API_BASE}/meetings/${meetingId}`);
                     if (!resp.ok) return;
                     const data = (await resp.json()).data || {};
-                    const text = (data.summary || '').trim();
-                    if (!text || text === (initialSummary || '').trim()) return;
+                    if (data.summary_pending) return;   // 后台还没结束，继续等
                     clearInterval(timer);
-                    const textEl = document.getElementById('summary-text');
-                    if (textEl) textEl.textContent = text;
-                    const note = document.getElementById('summary-pending-note');
-                    if (note) note.remove();
+                    if (summaryWatchTimer === timer) summaryWatchTimer = null;
+                    const text = (data.summary || '').trim() || '暂无摘要';
+                    if (resultMeetingId === mid) {
+                        const textEl = document.getElementById('summary-text');
+                        if (textEl) {
+                            textEl.textContent = text;
+                            textEl.style.color = '#333';
+                        }
+                        const note = document.getElementById('summary-pending-note');
+                        if (note) note.remove();
+                    }
+                    if (modalMeetingId === mid) {
+                        const modalTextEl = document.getElementById('modal-summary-text');
+                        if (modalTextEl) {
+                            modalTextEl.textContent = text;
+                            modalTextEl.style.color = '';
+                        }
+                        const modalNote = document.getElementById('modal-summary-note');
+                        if (modalNote) modalNote.remove();
+                    }
                 } catch (e) { /* 忽略单次失败，下次再试 */ }
-            }, 10000);
+            }, 8000);
+            summaryWatchTimer = timer;
         }
 
         function clearPendingRealtime() {
@@ -1734,7 +1770,7 @@
                             currentMeetingId = data.meeting_id;
                         }
                         if (data.meeting_id && data.result.summary_pending) {
-                            watchSummaryRefinement(data.meeting_id, data.result.summary);
+                            watchSummaryRefinement(data.meeting_id);
                         }
                     }
                     loadMeetingList();
@@ -1909,17 +1945,22 @@
             const response = await fetch(`${API_BASE}/meetings/${id}`);
             const result = await response.json();
             const data = result.data || {};
-            currentMeetingId = data.id || id;
+            const mid = data.id || id;
+            currentMeetingId = mid;
+            modalMeetingId = String(mid);
 
             document.getElementById('modal-title').textContent = data.title;
 
             // 构建梗概信息 HTML
             let overviewHtml = '';
-            if (data.summary) {
+            const summaryPending = !!data.summary_pending;
+            if (data.summary || summaryPending) {
                 overviewHtml += `
                     <div style="margin-bottom:16px; padding:12px; background:#f0f5ff; border-radius:8px; border-left:4px solid #1890ff;">
                         <h4 style="margin-bottom:8px; color:#1890ff;">📋 会议梗概</h4>
-                        <p style="line-height:1.8;">${data.summary}</p>
+                        ${summaryPending
+                            ? '<p id="modal-summary-text" style="line-height:1.8; color:#999;">⏳ 会议梗概正在生成（大模型归纳，约 1~2 分钟），完成后自动显示…</p><div id="modal-summary-note" style="font-size:12px; color:#999; margin-top:6px;">本窗口会自动刷新梗概，无需重新上传。</div>'
+                            : `<p id="modal-summary-text" style="line-height:1.8;">${escapeHtml(data.summary)}</p>`}
                     </div>
                 `;
             }
@@ -1928,7 +1969,7 @@
                     <div style="margin-bottom:16px;">
                         <h4 style="margin-bottom:8px;">🔑 关键词</h4>
                         <div style="display:flex; flex-wrap:wrap; gap:8px;">
-                            ${data.keywords.map(kw => `<span style="background:#e6f7ff; color:#1890ff; padding:4px 10px; border-radius:12px; font-size:13px;">${typeof kw === 'object' ? kw.word : kw}</span>`).join('')}
+                            ${data.keywords.map(kw => `<span style="background:#e6f7ff; color:#1890ff; padding:4px 10px; border-radius:12px; font-size:13px;">${escapeHtml(typeof kw === 'object' ? kw.word : kw)}</span>`).join('')}
                         </div>
                     </div>
                 `;
@@ -1938,7 +1979,7 @@
                     <div style="margin-bottom:16px;">
                         <h4 style="margin-bottom:8px;">📊 讨论主题</h4>
                         <div style="display:flex; flex-wrap:wrap; gap:8px;">
-                            ${data.topics.map(t => `<span style="background:#f6ffed; color:#52c41a; padding:4px 10px; border-radius:12px; font-size:13px;">${typeof t === 'object' ? t.topic : t}</span>`).join('')}
+                            ${data.topics.map(t => `<span style="background:#f6ffed; color:#52c41a; padding:4px 10px; border-radius:12px; font-size:13px;">${escapeHtml(typeof t === 'object' ? t.topic : t)}</span>`).join('')}
                         </div>
                     </div>
                 `;
@@ -1982,19 +2023,19 @@
                 <div style="margin-bottom:20px;">
                     <h4>转写内容</h4>
                     ${data.transcriptions.map(t => `
-                        <p><span class="speaker-tag">${t.speaker}</span> ${t.text}</p>
+                        <p><span class="speaker-tag">${escapeHtml(t.speaker)}</span> ${escapeHtml(t.text)}</p>
                     `).join('')}
                 </div>
                 ${data.compliance_report ? `
                     <div style="margin-bottom:20px;">
                         <h4>合规报告</h4>
-                        <p><strong>评分: ${data.compliance_report.total_score} (${data.compliance_report.score_level})</strong></p>
-                        <p>建议: ${data.compliance_report.suggestions.join(', ')}</p>
+                        <p><strong>评分: ${escapeHtml(data.compliance_report.total_score)} (${escapeHtml(data.compliance_report.score_level)})</strong></p>
+                        <p>建议: ${escapeHtml(data.compliance_report.suggestions.join(', '))}</p>
                         ${data.compliance_report.risk_time_markers && data.compliance_report.risk_time_markers.length > 0 ? `
                             <div style="margin-top:8px;">
                                 <p style="color:#ff4d4f;">⚠ 风险内容时间节点:</p>
                                 ${data.compliance_report.risk_time_markers.map(m => `
-                                    <p style="font-size:13px; color:#666;">${formatTime(m.start_time)} - ${m.keyword}: ${m.text}</p>
+                                    <p style="font-size:13px; color:#666;">${escapeHtml(formatTime(m.start_time))} - ${escapeHtml(m.keyword)}: ${escapeHtml(m.text)}${m.advisory ? '（提示，不扣分）' : ''}</p>
                                 `).join('')}
                             </div>
                         ` : ''}
@@ -2002,6 +2043,10 @@
                 ` : ''}
             `;
             document.getElementById('detail-modal').classList.add('show');
+            // 历史会议打开时如果梗概还在后台生成，启动轮询，完成后把占位替换为正式梗概
+            if (summaryPending) {
+                watchSummaryRefinement(mid);
+            }
         }
 
         function closeModal() {

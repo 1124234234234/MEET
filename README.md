@@ -435,18 +435,26 @@ python reanalyze_minutes.py --dry-run         # 先看会变多少，不写库
 没有门控时，一通正常销售电话会被判成「不合格 + 遗漏进度汇报 / 问题讨论 / 下周计划 / 风险说明」；
 现在改为明确提示「未匹配到适用的模板，建议按会议类型补充」。
 
+### 梗概与合规结果的一致性
+
+- **梗概生成中不展示快速版**：上传/实时会议结果先出后，会议梗概区域只显示「正在生成」占位，Qwen 摘要后台完成后页面自动替换为正式梗概（结果区与历史会议弹窗都会轮询 `summary_pending`，无需刷新或重新上传）；转写、会议纪要、合规结果可先查看；
+- **后台任务顺序**：摘要优化先于纪要改写启动，纪要改写线程会等待摘要完成（最长 300 秒），避免抽取式纪要先占位；
+- **「偏离主题」只提示不扣分**：语义跑题检测受个别字词影响、容易在阈值边缘翻转，现仅作为时间节点提示（前端标注「提示 · 不扣分」），不进入评分；
+- **评分对转写抖动不敏感**：各分项四舍五入取整后再求和，同一段音频两次识别只有同音字/语气词差异时总分保持一致（实测 108/109 两场复评均为 55 分）。
+
 ---
 
 ## 八、测试
 
 ```bash
-python tests/run_all_tests.py                  # 全部测试（15 个文件，约 15 分钟）
+python tests/run_all_tests.py                  # 全部测试（16 个文件，约 15 分钟）
 python tests/run_all_tests.py --with-text-models  # 连大模型摘要一起测（更吃内存）
 python tests/run_all_tests.py --quick          # 只跑语音链路与实时转写
 python tests/test_minutes_quality.py           # 纪要结构/待办/决议/数字校验（不加载模型）
 python tests/test_data_retention.py            # 会议数据保存周期清理（不加载模型）
 python tests/test_periodic_report.py           # 日报/周报/月报分桶与统计（不加载模型）
 python tests/test_topic_drift.py               # 合规“偏离主题”语义检测（假模型，不加载模型）
+python tests/test_score_stability.py           # 合规评分稳定性（偏差不扣分、取整同分；不加载模型）
 python tests/test_realtime_segmentation.py     # 实时转写分段/时延参数（不加载模型）
 python tests/test_summary_refinement.py        # 实时会议后台摘要优化（不加载模型）
 python tests/test_voice_pipeline.py            # 语音链路量化评测（含 CER / 混淆率）

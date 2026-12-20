@@ -1272,3 +1272,47 @@
     - 结论：上传 70 秒音频「分析完成」从约 100 秒降到 12.6 秒，摘要稍后
       自动升级为大模型版（无需用户刷新页面）；
     - test_summary_refinement.py 5/5、test_realtime_http.py 24/24，JS 语法检查通过。
+
+11.17 结果一致性：梗概占位与自动刷新、后台任务顺序、评分稳定化（2026-12-20 补充）
+
+  - 问题（现场反馈）：上传分析改成「先出抽取式摘要、后台 Qwen 重写」后，
+    ① 刚打开会议详情时「会议梗概」与正式纪要看起来一样——占位期展示的就是
+       抽取式快速版，且弹出历史会议时不会自动刷新成 Qwen 版；
+    ② 同一段音频上传两次（108、109 号会议），合规评分 49.36 → 51.95，
+       「偏离主题」提示从 3 条变 2 条（57.77s 那句处在阈值边缘）。
+  - 根因：① loadMeetingDetail 虽有 watchSummaryRefinement，但 viewMeeting 未调用；
+    ②「偏离主题」阈值 = median - 0.06，57.77s 那句相似度 0.6622 与阈值 0.6629
+    只差 0.0007，转写个别字词抖动即翻转；且每条偏离主题扣 2 分，总分随提示数量
+    漂移；语义分项按原始小数累加，也有零点几分抖动。
+  - 处理：
+    1. 前端梗概占位：summary_pending 为真时结果区/历史弹窗只显示「会议梗概正在
+       生成（大模型归纳，约 1~2 分钟），完成后自动显示」+ 提示，不展示抽取式
+       快速版；watchSummaryRefinement(meetingId) 单参轮询（8s×45 次），以
+       summary_pending 为准，结束后把正式梗概写入 #summary-text 与
+       #modal-summary-text 并移除占位；viewMeeting 打开时也启动轮询；
+    2. 后台任务顺序：上传链路先 schedule_summary_refinement 再
+       minutes_writer.schedule_refinement；纪要改写线程启动后先等待
+       meeting_store.is_summary_pending(meeting_id) 变假（最多 300s）再改写，
+       避免抽取式纪要版先于正式梗概出现；
+    3. 评分稳定化（modules/compliance_checker.py）：
+       - 「偏离主题」仅作人工复核提示，不再扣分（删除 risk_score 中
+         len(drift_risks) * 2，risk 分项只由风险关键词/正则风险决定）；标记增加
+         advisory: True，前端显式标注「提示 · 不扣分」，建议文案写「仅作提示，
+         不计入扣分」；
+       - 阈值加 _DRIFT_SIM_EPS = 0.01 容差，边缘句子不再一抖就翻转；
+       - 各分项 float(round(value)) 取整后再求和，吸收语义相似度 22.10→22.47、
+         要点 13.26→13.48 这类小数抖动（本次两场复评均落到 55 分）；
+    4. 顺带安全加固：结果区与历史弹窗对梗概/关键词/主题/转写/建议/等级等统一
+       escapeHtml（含引号），风险节点改用 data-alert + this.dataset.alert 触发
+       alert，避免文本被当成 HTML/JS 执行。
+  - 验证：
+    - 同音频两场会议（108/109）用新逻辑重算：总分均 55.0（语义 22、要点 13、
+      风险 20、关键词 0），偏离主题提示均只有 62.48s、67.71s 两条；
+    - test_compliance.py 4/4、test_topic_drift.py 7/7、test_minutes_quality.py
+      44/44、test_meeting_documents.py 74/74、test_summary_refinement.py 9/9
+      （新增「摘要完成后 pending 清除」「纪要改写等待摘要」用例）、
+      test_score_stability.py 10/10（新增：语义抖动取整后同分、偏离主题不扣分）；
+    - 内联 JS node --check 通过；Python 编译检查通过。
+  - 说明：两次转写的分段数量、起止时间完全一致（9 句），文字仅个别同音字/
+    语气词差异，来自不同进程 CPU 解码的微小浮点差异，不能也无需消除；
+    会议梗概与合规结论已对这种抖动不敏感。

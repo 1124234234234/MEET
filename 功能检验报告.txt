@@ -421,9 +421,10 @@ bge-small-zh-v1.5 句向量余弦相似度；与关键词命中（权重 10 分�
   tests/test_data_retention.py       10/10 通过
   tests/test_periodic_report.py      12/12 通过
   tests/test_topic_drift.py           7/7  通过
+  tests/test_score_stability.py      10/10 通过
   tests/test_realtime_segmentation.py 13/13 通过
-  tests/test_summary_refinement.py    5/5  通过
-  （全部 15 个测试文件 100% 通过；一次完整运行约 15 分钟）
+  tests/test_summary_refinement.py    9/9  通过
+  （全部 16 个测试文件 100% 通过；一次完整运行约 15 分钟）
 
 
 五、检验结论
@@ -702,3 +703,26 @@ bge-small-zh-v1.5 句向量余弦相似度；与关键词命中（权重 10 分�
      - 实测（真实 70 秒 m4a，HTTP 上传）：结果就绪约 100 秒 → **12.6 秒**；
        后台摘要约 91 秒完成，摘要 128→145 字并自动刷新；纪要改写成功；
        test_summary_refinement.py 5/5、test_realtime_http.py 24/24 全部通过。
+
+57. **结果一致性修复：梗概占位与自动刷新、后台任务顺序、评分稳定化**（2026-12-20）：
+     - 问题：上传分析改为「先出抽取式摘要、后台 Qwen 重写」后，用户看到会议梗概
+       与正式纪要几乎一样（占位期直接展示抽取式快速版），历史弹窗打开后也不会自动
+       刷新；同一段音频两次上传，合规评分 49.36 → 51.95、偏离主题提示 3 条 → 2 条。
+     - 处理：
+       * 梗概生成期间页面只显示「会议梗概正在生成」占位，后台完成后自动替换为
+         Qwen 归纳的正式梗概（结果区与历史弹窗都用 watchSummaryRefinement 轮询，
+         以 summary_pending 为准，完成后移除占位并停止轮询）；
+       * 上传链路改为先注册摘要后台任务、再排队纪要改写；纪要改写线程在摘要优化
+         完成前等待（最多 300s），避免抽取式纪要版先于梗概出现；
+       * 「偏离主题」语义检测改为仅提示不扣分（标记 advisory，保留时间节点并标注
+         「提示 · 不扣分」）；评分前各分项四舍五入取整再求和，吸收转写个别字词
+         抖动；阈值加 0.01 容差；
+       * 前端对梗概/关键词/主题/转写/建议等统一 escapeHtml（含引号），风险节点
+         改用 data 属性传文本，防注入。
+     - 验证：同音频两场会议（108/109）用新逻辑复评均 55 分（语义 22 / 要点 13 /
+       风险 20 / 关键词 0），偏离主题提示均只剩 62.48s、67.71s 两处；
+       test_compliance.py 4/4、test_topic_drift.py 7/7、test_minutes_quality.py 44/44、
+       test_meeting_documents.py 74/74、test_summary_refinement.py 9/9（新增纪要等待
+       摘要用例）、test_score_stability.py 10/10（新增）；内联 JS node --check 通过。
+     - 说明：两次转写分段数量与起止时间完全一致（9 句），仅个别同音字/语气词不同，
+       来自不同进程 CPU 解码的微小浮点差异；会议梗概与合规结论现已对这类抖动不敏感。

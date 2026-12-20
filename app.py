@@ -544,16 +544,19 @@ def _process_meeting_async(meeting_id, audio_path, enable_diarization, enable_co
                 meeting.documents_dir = stored['directory']
                 db.session.commit()
                 print(f'Meeting {meeting_id}: 会议文档已生成 -> {stored["directory"]}')
-                # 纪要正文的大模型改写放后台：分析结果先给用户，几十秒后自动刷新文档
-                minutes_writer.schedule_refinement(meeting_id)
-                # 摘要的大模型版本同样放后台：完成后更新 meeting.summary 并刷新文档，
-                # 前端看到 summary_pending 会轮询并自动替换为优化版
+                # 摘要的大模型版本先排后台：完成后更新 meeting.summary 并刷新文档，
+                # 前端看到 summary_pending 会轮询并自动替换为优化版。
+                # 顺序很重要：纪要改写线程启动后会先等摘要优化结束（见
+                # minutes_writer.schedule_refinement），这样用户看到的「会议梗概」
+                # 约 1 分钟先变成大模型版，而不是被排在后面等两分钟。
                 try:
                     from modules import meeting_store
 
                     meeting_store.schedule_summary_refinement(meeting_id)
                 except Exception as exc:
                     print(f'Meeting {meeting_id}: 排入后台摘要优化失败（保留快速版摘要）: {exc}')
+                # 纪要正文的大模型改写放后台：分析结果先给用户，几十秒后自动刷新文档
+                minutes_writer.schedule_refinement(meeting_id)
             except Exception as exc:
                 db.session.rollback()
                 print(f'Meeting {meeting_id}: 生成会议文档失败（不影响入库）: {exc}')

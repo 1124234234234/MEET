@@ -885,6 +885,18 @@ def schedule_refinement(meeting_id, delay=0.0):
             time.sleep(delay)
         except Exception:
             pass
+        # 摘要（会议梗概）和纪要正文共用同一个本地大模型，串行执行。先等摘要优化
+        # 结束再改写纪要：用户最先看到、最关心的是梗概，约 1 分钟先出；否则两个
+        # 线程抢锁顺序不定，梗概可能被排在纪要后面多等一分钟。最多等 5 分钟，
+        # 摘要线程异常退出时 pending 标记会在 finally 清掉，不会卡死这里。
+        try:
+            from modules import meeting_store as _meeting_store
+
+            deadline = time.time() + 300
+            while _meeting_store.is_summary_pending(meeting_id) and time.time() < deadline:
+                time.sleep(0.5)
+        except Exception as exc:
+            print(f'[纪要] 等待摘要优化结束失败（继续改写）: {exc}')
         try:
             from app import app as flask_app
             from database import db

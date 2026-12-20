@@ -6,7 +6,9 @@
   1. 会议入库时摘要为占位/抽取式时，后台线程会用大模型（或 ENABLE_TEXT_MODELS=false
      时的抽取式）重写摘要并更新数据库；
   2. 摘要变化后会议文档（会议纪要/会议记录概要）被刷新；
-  3. 会议不存在时安全返回、不抛异常。
+  3. 会议不存在时安全返回、不抛异常；
+  4. 摘要优化结束后 pending 标记被清除（前端据此把「正在生成」占位替换为正式梗概）；
+  5. 纪要改写线程会等待摘要优化先结束（梗概约 1 分钟先出，不被纪要改写挤到后面）。
 
 运行：python tests/test_summary_refinement.py
 """
@@ -84,6 +86,10 @@ def test_background_summary():
         record('会议文档已生成', bool(meeting and meeting.documents_dir
                                       and os.path.isdir(meeting.documents_dir)),
                str(meeting.documents_dir if meeting else ''))
+        deadline = time.time() + 30
+        while time.time() < deadline and meeting_store.is_summary_pending(meeting_id):
+            time.sleep(0.2)
+        record('摘要完成后 pending 标记已清除', not meeting_store.is_summary_pending(meeting_id))
 
 
 def test_missing_meeting():
@@ -93,11 +99,48 @@ def test_missing_meeting():
     time.sleep(1.0)
 
 
+def test_minutes_waits_for_summary():
+    """纪要改写的后台线程应先等摘要优化结束（Qwen 串行，梗概优先）。"""
+    print('\n[3] 纪要改写等待摘要优化先完成')
+    from modules import minutes_writer, meeting_store as ms
+    import modules.text_analyzer as ta
+
+    meeting_id = _seed()
+    calls = []
+    original = ta.distill_minutes
+
+    def fake_distill(*args, **kwargs):
+        calls.append(time.time())
+        return ['测试纪要正文（改写版）']
+
+    ta.distill_minutes = fake_distill
+    # 模拟摘要线程仍在后台生成：手动把该会议标为 pending
+    with ms._pending_summary_lock:
+        ms._pending_summary_ids.add(int(meeting_id))
+    try:
+        ok = minutes_writer.schedule_refinement(meeting_id)
+        record('纪要改写任务已排入', ok is True)
+        time.sleep(2.0)
+        record('摘要未完成时纪要改写不启动', len(calls) == 0,
+               f'已启动 {len(calls)} 次')
+        with ms._pending_summary_lock:
+            ms._pending_summary_ids.discard(int(meeting_id))
+        deadline = time.time() + 15
+        while time.time() < deadline and not calls:
+            time.sleep(0.2)
+        record('摘要完成后纪要改写开始', len(calls) == 1, f'已启动 {len(calls)} 次')
+        time.sleep(1.0)
+    finally:
+        ta.distill_minutes = original
+        with ms._pending_summary_lock:
+            ms._pending_summary_ids.discard(int(meeting_id))
+
+
 def main():
     print('=' * 68)
     print('实时会议后台摘要优化测试')
     print('=' * 68)
-    for func in (test_background_summary, test_missing_meeting):
+    for func in (test_background_summary, test_missing_meeting, test_minutes_waits_for_summary):
         try:
             func()
         except Exception as exc:

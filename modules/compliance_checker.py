@@ -261,12 +261,15 @@ def calculate_compliance_score(transcription_text, knowledge_base_items, score_w
     semantic_risks = detect_semantic_risks(transcription_text, transcription_segments)
     risk_time_markers.extend(semantic_risks)
 
-    # 语义「偏离主题」：跑题内容不含风险词，关键词匹配发现不了，这里按句向量中心距离补充
+    # 语义「偏离主题」：跑题内容不含风险词，关键词匹配发现不了，这里按句向量中心距离补充。
+    # 它只作「人工复核提示」，不扣分：句向量相似度受转写个别字词影响，实测同一段音频
+    # 两次识别（9 句中 1 句阈值边缘）会差 0.6 分、多标 1 条提示。合规结论应当对这类
+    # 噪声不敏感，所以只保留时间节点提示，分数只由关键词/正则风险与语义相似度决定。
     drift_risks = detect_topic_drift(transcription_segments, transcription_text)
     risk_time_markers.extend(drift_risks)
 
     risk_score = max(0, weights['risk_detection'] - len(risk_keywords_found) * 5
-                     - len(semantic_risks) * 3 - len(drift_risks) * 2)
+                     - len(semantic_risks) * 3)
     score_components['risk_detection'] = risk_score
     
     # 4. 关键词命中（10分）- 只统计最相关政策的关键词
@@ -289,7 +292,13 @@ def calculate_compliance_score(transcription_text, knowledge_base_items, score_w
     
     keyword_rate = len(matched_keywords) / max(len(relevant_keywords), 1)
     score_components['keyword_matching'] = keyword_rate * weights['keyword_matching']
-    
+
+    # 各分项取整后再求和：同一段音频两次识别若只有个别同音字/语气词差异，
+    # 语义相似度会带零点几分的抖动（实测语义分 22.10 -> 22.47、要点分 13.26 -> 13.48）。
+    # 分项取整可让总分在同一音频的复评中保持一致（本次两场复评均落到 55 分），
+    # 避免「每次上传分数都不一样」。
+    score_components = {key: float(round(value)) for key, value in score_components.items()}
+
     # 总分
     total_score = sum(score_components.values())
     
@@ -297,7 +306,8 @@ def calculate_compliance_score(transcription_text, knowledge_base_items, score_w
     suggestions = generate_suggestions(total_score, covered_points, all_required_points, risk_keywords_found)
     if drift_risks:
         suggestions.append(
-            f'发现 {len(drift_risks)} 处疑似偏离主题的发言，已标记对应时间节点，请人工复核')
+            f'发现 {len(drift_risks)} 处疑似偏离主题的发言，已标记对应时间节点'
+            '（仅作提示，不计入扣分），请人工复核')
     if template_rejected:
         # 明确告知「没有适用的模板」，并给出可操作的方向，而不是让用户以为真的漏了一堆要点
         suggestions.insert(0, (
@@ -498,6 +508,7 @@ _DRIFT_SIM_CAP = 0.68            # 与全场语义中心的相似度高于该值
 _DRIFT_SIM_MARGIN = 0.06         # 低于「中位相似度 - 该差值」才判跑题（相对判据，避免绝对阈值失灵）
 _DRIFT_MIN_SEGMENTS = 3          # 分句太少时中心不可靠，不做判断
 _DRIFT_MAX_RATIO = 0.6           # 超过该比例的分句都“跑题”时，说明全场内容本身发散，中心不可靠
+_DRIFT_SIM_EPS = 0.01            # 判定余量：必须明显低于阈值（>0.01）才标记，避免阈值边缘抖动
 
 
 def detect_topic_drift(segments, text=None):
@@ -533,8 +544,10 @@ def detect_topic_drift(segments, text=None):
         centroid = encoded.median(dim=0).values
         similarities = util.cos_sim(encoded, centroid.unsqueeze(0)).squeeze(1)
         median_sim = float(similarities.median())
-        # 相对判据 + 绝对上限：既要比全场中位明显低，又不能超过 0.68 的高相似区间
-        threshold = min(_DRIFT_SIM_CAP, median_sim - _DRIFT_SIM_MARGIN)
+        # 相对判据 + 绝对上限：既要比全场中位明显低，又不能超过 0.68 的高相似区间。
+        # 再留 _DRIFT_SIM_EPS 的判定余量：同一段音频两次识别只差个别字时，阈值边缘
+        # 的分句（实测 0.6622 vs 0.6629）会在标记/不标记之间来回跳。
+        threshold = min(_DRIFT_SIM_CAP, median_sim - _DRIFT_SIM_MARGIN) - _DRIFT_SIM_EPS
         drift_indices = [i for i, sim in enumerate(similarities)
                          if float(sim) < threshold]
 
@@ -551,6 +564,7 @@ def detect_topic_drift(segments, text=None):
                 'end_time': seg.get('end_time', 0),
                 'text': sentence,
                 'severity': 'medium',
+                'advisory': True,
             })
         return risks
     except Exception as exc:
