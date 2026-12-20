@@ -1100,7 +1100,12 @@
         async function loadMeetingDetail(meetingId) {
             const response = await fetch(`${API_BASE}/meetings/${meetingId}`);
             const result = await response.json();
-            renderResult(result.data);
+            const data = result.data || {};
+            renderResult(data);
+            // 上传分析也先给快速摘要，大模型版在后台生成：摘要待优化时自动轮询刷新
+            if (data.summary_pending) {
+                watchSummaryRefinement(meetingId, data.summary);
+            }
         }
 
         function renderResult(data) {

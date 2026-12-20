@@ -9,9 +9,25 @@ FunASR 取代的旧 Whisper 实时模块），既难复用也不好定位问题�
 """
 import json
 import os
+import threading
 
 from database import db
 from models import ComplianceReport, Meeting, Transcription
+
+# 正在后台做「大模型摘要优化」的会议 id：/api/meetings/<id> 据此告诉前端
+# 「摘要稍后会自动更新」（未完成时前端会轮询并自动替换摘要文本）
+_pending_summary_ids = set()
+_pending_summary_lock = threading.Lock()
+
+
+def is_summary_pending(meeting_id):
+    """该会议的摘要是否仍在后台用大模型优化。"""
+    try:
+        key = int(meeting_id)
+    except (TypeError, ValueError):
+        return False
+    with _pending_summary_lock:
+        return key in _pending_summary_ids
 
 # 记录需要保证存在的列：(列名, SQLite 类型)
 _MEETING_COLUMNS = [
@@ -241,9 +257,7 @@ def schedule_summary_refinement(meeting_id):
     （本机 CPU 约 1~2 分钟）在这个后台线程里生成，成功后更新 meeting.summary
     并重写会议文档。失败则保留抽取式摘要，不影响已有数据。
     """
-    import threading
-
-    def _worker():
+    def _run():
         try:
             from app import app as flask_app
             from database import db as _db
@@ -324,9 +338,20 @@ def schedule_summary_refinement(meeting_id):
 
             traceback.print_exc()
 
+    def _worker():
+        try:
+            _run()
+        finally:
+            with _pending_summary_lock:
+                _pending_summary_ids.discard(int(meeting_id))
+
     try:
+        with _pending_summary_lock:
+            _pending_summary_ids.add(int(meeting_id))
         threading.Thread(target=_worker, daemon=True).start()
         return True
     except Exception as exc:
+        with _pending_summary_lock:
+            _pending_summary_ids.discard(int(meeting_id))
         print(f'[摘要] 无法启动后台优化线程: {exc}')
         return False

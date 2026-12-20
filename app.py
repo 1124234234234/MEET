@@ -197,7 +197,14 @@ def get_meeting(meeting_id):
     data = meeting.to_dict()
     data['transcriptions'] = [t.to_dict() for t in transcriptions]
     data['compliance_report'] = compliance_report.to_dict() if compliance_report else None
-    
+    # 摘要是否仍在后台用大模型优化（前端据此显示提示并自动刷新摘要）
+    try:
+        from modules import meeting_store
+
+        data['summary_pending'] = meeting_store.is_summary_pending(meeting_id)
+    except Exception:
+        data['summary_pending'] = False
+
     return jsonify({'code': 200, 'data': data})
 
 @app.route('/api/meetings', methods=['POST'])
@@ -420,11 +427,15 @@ def _process_meeting_async(meeting_id, audio_path, enable_diarization, enable_co
             print(f'Meeting {meeting_id}: 纪要结构化失败，退回旧抽取: {exc}')
             insights = None
 
-        update_progress(75, '正在生成会议摘要（CPU 推理，约需 1~2 分钟）...')
+        # 摘要先给抽取式快速版（秒级），大模型版在入库后由后台线程生成并
+        # 自动刷新（meeting_store.schedule_summary_refinement）：CPU 上 Qwen 要
+        # 30~90 秒，不该让上传分析的用户干等它。
+        update_progress(75, '正在生成会议摘要（快速版，稍后后台优化）...')
         # 关键词与主题直接复用上面算好的结果：摘要内部也要用它们，
         # 不传的话会再算一遍（主题分析要跑句向量模型，重复一次多花 1~3 秒）
         summary = generate_summary(full_text, max_length=300,
-                                   keywords=keywords, topics=topics, insights=insights)
+                                   keywords=keywords, topics=topics, insights=insights,
+                                   use_model=False)
 
         update_progress(80, '正在提取待办事项与决议...')
         if insights:
@@ -535,11 +546,19 @@ def _process_meeting_async(meeting_id, audio_path, enable_diarization, enable_co
                 print(f'Meeting {meeting_id}: 会议文档已生成 -> {stored["directory"]}')
                 # 纪要正文的大模型改写放后台：分析结果先给用户，几十秒后自动刷新文档
                 minutes_writer.schedule_refinement(meeting_id)
+                # 摘要的大模型版本同样放后台：完成后更新 meeting.summary 并刷新文档，
+                # 前端看到 summary_pending 会轮询并自动替换为优化版
+                try:
+                    from modules import meeting_store
+
+                    meeting_store.schedule_summary_refinement(meeting_id)
+                except Exception as exc:
+                    print(f'Meeting {meeting_id}: 排入后台摘要优化失败（保留快速版摘要）: {exc}')
             except Exception as exc:
                 db.session.rollback()
                 print(f'Meeting {meeting_id}: 生成会议文档失败（不影响入库）: {exc}')
 
-        update_progress(100, '分析完成')
+        update_progress(100, '分析完成（摘要将在后台自动优化）')
         print(f'Meeting {meeting_id} 分析完成，总耗时 {_time.time()-started:.1f}s')
 
     except Exception as exc:

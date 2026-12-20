@@ -35,6 +35,10 @@ _QWEN_MODEL_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(
 # 摘要模型加载锁：启动预热线程和首次请求可能同时进来，没有锁会重复加载
 # （一瞬间多吃几 GB 内存，在 16GB 机器上足够把系统逼进内存压缩）。
 _qwen_lock = threading.Lock()
+# 摘要/纪要的后台改写可能同时发起（两个线程共用同一个 Qwen 模型）：
+# CPU 推理并发跑会互相抢线程、都变慢。用一把生成锁把 Qwen 生成串行化，
+# 避免「摘要优化」与「纪要改写」两个后台任务同时推理。
+_qwen_generate_lock = threading.Lock()
 
 # 摘要生成的 token 上限。
 # 最终摘要会被截断到 max_length（默认 300 字符，约 200~220 token），
@@ -177,7 +181,7 @@ def _qwen_summarize(text, max_length=300, facts=None):
         max_new_tokens = min(int(max_length), QWEN_MAX_NEW_TOKENS)
 
         # inference_mode 比 no_grad 再省一点算子簿记开销
-        with torch.inference_mode():
+        with _qwen_generate_lock, torch.inference_mode():
             outputs = model.generate(
                 **inputs,
                 max_new_tokens=max_new_tokens,
@@ -190,7 +194,8 @@ def _qwen_summarize(text, max_length=300, facts=None):
                 repetition_penalty=1.1,
             )
 
-        result = tokenizer.decode(outputs[0][inputs['input_ids'].shape[1]:], skip_special_tokens=True)
+            result = tokenizer.decode(outputs[0][inputs['input_ids'].shape[1]:],
+                                      skip_special_tokens=True)
         return result.strip()
     except Exception as e:
         print(f"[摘要模型] Qwen2.5生成失败: {e}")
@@ -560,7 +565,7 @@ def _rewrite_candidates_with_model(pairs):
         inputs = {key: value.to(model.device) for key, value in inputs.items()}
         import torch
 
-        with torch.inference_mode():
+        with _qwen_generate_lock, torch.inference_mode():
             outputs = model.generate(
                 **inputs,
                 max_new_tokens=len(pairs) * 80 + 40,
@@ -569,8 +574,8 @@ def _rewrite_candidates_with_model(pairs):
                 pad_token_id=tokenizer.eos_token_id,
                 repetition_penalty=1.05,
             )
-        raw = tokenizer.decode(outputs[0][inputs['input_ids'].shape[1]:],
-                              skip_special_tokens=True)
+            raw = tokenizer.decode(outputs[0][inputs['input_ids'].shape[1]:],
+                                  skip_special_tokens=True)
         lines = [line.strip() for line in raw.replace('\r', '\n').split('\n')]
         lines = [line for line in lines if line]
         rewritten = []
