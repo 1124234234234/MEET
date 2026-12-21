@@ -424,7 +424,8 @@ bge-small-zh-v1.5 句向量余弦相似度；与关键词命中（权重 10 分�
   tests/test_score_stability.py      10/10 通过
   tests/test_realtime_segmentation.py 13/13 通过
   tests/test_summary_refinement.py    9/9  通过
-  （全部 16 个测试文件 100% 通过；一次完整运行约 15 分钟）
+  tests/test_long_audio_stability.py 34/34 通过
+  （全部 17 个测试文件 100% 通过；一次完整运行约 15 分钟）
 
 
 五、检验结论

@@ -1316,3 +1316,71 @@
   - 说明：两次转写的分段数量、起止时间完全一致（9 句），文字仅个别同音字/
     语气词差异，来自不同进程 CPU 解码的微小浮点差异，不能也无需消除；
     会议梗概与合规结论已对这种抖动不敏感。
+
+60. **长会议稳定性：录音落盘 + 增量说话人 + 会话清理 + 中断恢复**（2026-12-21）：
+   - 问题：
+     ① 实时转写 `FunASRRealtimeTranscriber.all_audio_data` 把整场录音以 float32
+        数组存在内存里（1 小时约 230MB，且每次刷新说话人都要整段拼接重算）；
+     ② 实时说话人标注每次刷新都对「从开头到当前」的全部音频重算一次声纹，
+        越开越长、越开越慢，虽然放进了后台线程但工作量仍随时长线性增长；
+     ③ 浏览器关闭/断网时来不及调 /api/realtime/discard，_sessions 里的会话与
+        半截录音无人清理；服务崩溃/重启后，数据库里停在 status='processing'
+        的会议没有任何恢复或重试入口。
+   - 处理：
+     1. modules/funasr_transcriber.py 新增 `_AudioSpool`：第一块音频到达时创建
+        WAV 文件（与采集端实际采样率一致），之后每块追加写入、`samples` 计数；
+        内存只保留尚未识别并送出结果的 `self.buffer`。`read_range(秒)` 供增量
+        说话人与停止校准读取；`ensure_file()` 把写盘失败时退回内存的部分补写；
+        `close()` 释放内存。转写器 `duration_seconds()` 改为 `spool.samples/sr`；
+        `save_audio_file()` 用 `ensure_file()`；`cleanup_audio_file()` 在会话被
+        放弃/闲置/无有效语音时删除文件。Socket.IO 与 HTTP 两条通道共用此逻辑。
+     2. 增量说话人：`incremental_diarize`（modules/speaker_diarization.py）只对
+        新增音频提取嵌入，与累计簇质心（按窗口数加权的归一化均值）比余弦相似度；
+        相似度 ≥0.5 归入该说话人并更新质心，否则新建（最多 Config.
+        SPEAKER_MAX_SPEAKERS 个）。嵌入改用 CAM++（192 维）：实测 gt_2spk 同一人
+        相似度中位数 0.70、不同人 0.05；gt_meeting 同一人 0.71、不同人 0.14
+        （最大 0.46）；MFCC(114 维) 的同一人 0.86~0.99 与不同人 0.86~0.92 几乎
+        重叠，任何固定阈值都不可靠（此前用 0.62 实测 6 个样例全部只分出 1 人）。
+        `extract_embeddings` 增加 `min_model_windows`（实时增量传 1，整场至少 3），
+        避免只含 1~2 个窗口的新段被误退回 MFCC 导致维度不一致；维度不一致时跳过
+        本批归属而不报错。转写器后台线程只对 `[speaker_processed_seconds,
+        target_seconds)` 的新音频调用它（use_model=True），不再全量重算；停止时
+        `_finalize_speaker_labels` 对 ≤240 秒的录音做一次全量 CAM++ 校准；长录音
+        保留增量结果（全量 CAM++ CPU 约 0.03 秒/窗口，1 小时约 3 分钟，会卡住
+        停止请求），由随后整段分析（app.py 的 speaker_diarization_simple 默认
+        CAM++ 凝聚聚类）写入最终标签。
+     3. modules/realtime_api.py：新增 `_last_active`、`SessionLimitError`、
+        `_idle_session_seconds()`（Config.REALTIME_SESSION_IDLE_SECONDS，默认
+        1800，<=0 关闭）、`_max_sessions()`（默认 16）；`_prune()` 在清理过期
+        结果之外，把超闲置阈值的会话从 `_sessions` 弹出、`_last_active` 删除并
+        调用 `cleanup_audio_file()` 删除半截录音，同时把仍为 recording 的结果
+        标为 failed（'会话闲置超时，已自动清理（未完成的录音已删除）'）；
+        `push_chunk` 刷新 `_last_active` 与结果的 `updated_at`（否则长会议超过
+        _RESULT_TTL=3600 秒时进行中的结果会被当过期结果删掉）；`start_session`
+        在会话数达到上限时抛 `SessionLimitError`（app.py 返回 429）；
+        `discard` 用 `cleanup_audio_file()`。
+     4. 新建 modules/startup_recovery.py：`recover_interrupted_meetings(app)`
+        在 app_context 中把所有 status='processing' 的会议改为 failed（摘要为空
+        时写入 INTERRUPTED_SUMMARY 说明是服务中断、可点「重新分析」），并用已有
+        转写调用 minutes_writer.write_documents 刷新三份文档，返回恢复的 id 列表；
+        假设单进程部署（多 worker 时需改心跳判断）。app.py 的 main() 在
+        preload_models_async() 之前调用它（异常不影响启动）。
+     5. app.py 新增 `POST /api/meetings/<int:meeting_id>/reanalyze`：processing
+        返回 409；audio_path 缺失/不存在返回 409；否则删除旧 Transcription、
+        ComplianceReport，置 status='processing'、清空分数，写 progress 并 emit，
+        起线程 `_process_meeting_async(meeting_id, audio_path, True, True)`，返回
+        `{'code':200,'message':'已开始重新分析','data':{'meeting_id','status'}}`。
+        templates/index.html 历史列表/详情弹窗为 failed 状态显示「重新分析」按钮
+        （reanalyzeMeeting(id, button)：确认会覆盖现有结果 → POST → 关闭旧弹窗 →
+        重建列表，失败恢复按钮）；标题改用 escapeHtml。
+   - 验证：
+     - 实时说话人 10 秒分块增量（CAM++、阈值 0.5）：gt_2spk 2 人 / gt_meeting 3 人 /
+       compliant、risky、multi_topic 各 1 人，与整场 CAM++ 聚类人数一致；
+       44 秒/66.8 秒样例总耗时约 10.6/5.5 秒（含模型首次加载）；
+     - 新增 tests/test_long_audio_stability.py 34/34 通过：写入/读回/关闭/内存兜底、
+       转写器边录边落盘与停止文件完整、长录音停止保留增量标签（mock 断言不触发
+       全量重算）、增量说话人数与覆盖、维度不一致兜底、闲置会话清理与结果标失败、
+       会话数上限、启动恢复（failed + 中断原因 + 三份文档 + 不影响已完成会议 +
+       幂等）、重新分析接口（200 排队 / 清空旧结果 / 传参 / 409 两种情形）；
+     - 旧测试 test_realtime_segmentation.py 的 13 项口径未变（刷新间隔仍随时长
+       放大：600 秒→60 秒、3600 秒→120 秒）；Python 编译检查通过。

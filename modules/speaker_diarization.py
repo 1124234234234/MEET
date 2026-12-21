@@ -125,7 +125,7 @@ def _build_windows(regions):
     return windows
 
 
-def _speaker_model_embeddings(y, sr, windows, batch_size=32):
+def _speaker_model_embeddings(y, sr, windows, batch_size=32, min_windows=3):
     """
     用 CAM++ 声纹模型提取 192 维说话人嵌入（批处理，L2 归一化）。
 
@@ -147,7 +147,7 @@ def _speaker_model_embeddings(y, sr, windows, batch_size=32):
             continue
         chunks.append(chunk.astype(np.float32))
         valid_windows.append((start, end))
-    if len(valid_windows) < 3:
+    if len(valid_windows) < max(1, int(min_windows)):
         return None
 
     embeddings = []
@@ -172,18 +172,20 @@ def _speaker_model_embeddings(y, sr, windows, batch_size=32):
         print(f'[说话人分离] CAM++ 嵌入提取失败，退回 MFCC 特征: {exc}')
         return None
 
-    if len(embeddings) < 3:
+    if len(embeddings) < max(1, int(min_windows)):
         return None
     return kept_windows, np.asarray(embeddings, dtype=np.float32)
 
 
-def extract_embeddings(y, sr, regions=None, use_model=True):
+def extract_embeddings(y, sr, regions=None, use_model=True, min_model_windows=3):
     """
     提取说话人嵌入向量。
 
-    优先使用 CAM++ 声纹模型（192 维，准确率高但慢，约 15 窗口/秒）；
+    优先使用 CAM++ 声纹模型（192 维，准确率高，实测约 20~30 窗口/秒）；
     use_model=False 或 SPEAKER_EMBED_MODEL=mfcc 时退回 MFCC 倒谱特征
-    （快，实时增量标注用）。返回 (windows, embeddings)，embeddings 已 L2 归一化。
+    （快，仅作取不到模型时的兜底）。返回 (windows, embeddings)，embeddings 已
+    L2 归一化。min_model_windows：整场聚类至少要有 3 个窗口才有意义；实时增量
+    每次只处理新增的几秒音频，传 1 即可，避免短段被误退回 MFCC 导致维度不一致。
     """
     if regions is None:
         regions = detect_speech_regions(y, sr=sr)
@@ -194,7 +196,7 @@ def extract_embeddings(y, sr, regions=None, use_model=True):
     windows = _build_windows(regions)
 
     if use_model and os.environ.get('SPEAKER_EMBED_MODEL', 'auto').lower() not in ('mfcc', 'off', '0'):
-        model_result = _speaker_model_embeddings(y, sr, windows)
+        model_result = _speaker_model_embeddings(y, sr, windows, min_windows=min_model_windows)
         if model_result is not None:
             kept_windows, embeddings = model_result
             print(f'  [说话人分离] CAM++ 声纹嵌入 {embeddings.shape}')
@@ -829,6 +831,163 @@ def speaker_diarization_simple(audio_path=None, num_speakers=None, timeout=180,
 
     print(f'[说话人分离] 超时（{timeout}s），跳过')
     return []
+
+
+# 实时增量归属：新窗口嵌入与已有簇质心的余弦相似度达到该阈值即归入该说话人，
+# 否则新建一个说话人。实时增量必须用 CAM++ 声纹嵌入（192 维）：实测
+# gt_2spk / gt_meeting 上同一说话人相似度中位数 0.70~0.71、不同说话人
+# 0.05~0.14（最大值 0.46），取 0.5 能把两类干净分开；MFCC(114 维) 的
+# 同一人 0.86~0.99 与不同人 0.86~0.92 几乎重叠，任何固定阈值都不可靠。
+INCREMENTAL_MATCH_THRESHOLD = 0.5
+
+
+def _next_speaker_id(ids):
+    """按现有 SPEAKER_xx 编号顺延，生成下一个未使用的说话人编号。"""
+    used = set()
+    for sid in ids:
+        text = str(sid)
+        if text.startswith('SPEAKER_'):
+            tail = text.rsplit('_', 1)[-1]
+            if tail.isdigit():
+                used.add(int(tail))
+    number = 0
+    while number in used:
+        number += 1
+    return f'SPEAKER_{number:02d}'
+
+
+def incremental_diarize(audio, sr=DEFAULT_SR, centroids=None, speaker_ids=None,
+                        counts=None, max_speakers=None, use_model=True,
+                        regions=None, similarity_threshold=INCREMENTAL_MATCH_THRESHOLD):
+    """
+    对「新增的一小段音频」做增量说话人归属（实时刷新用，不重算整场录音）。
+
+    默认 use_model=True 走 CAM++ 声纹嵌入（约 0.03~0.05 秒/窗口，只算新音频，开销
+    不随会议时长增长）；use_model=False 的 MFCC 仅用于测试/取不到模型时的兜底。
+
+    centroids / speaker_ids / counts 是此前累积的簇质心（L2 归一化）、对应的
+    说话人编号、每个簇累计的窗口数；本函数只对传入的新音频提取嵌入：
+      - 与最近质心的余弦相似度 >= similarity_threshold：归入该说话人，并在线
+        更新质心（按窗口数加权的均值再归一化）；
+      - 否则新建一个说话人（人数达到 max_speakers 后不再新建，归入最近者）。
+
+    返回：
+        {'turns': [{'start','end','speaker'}...],   # 时间相对传入 audio 的起点
+         'centroids': [...], 'speaker_ids': [...], 'counts': [...],
+         'new_speakers': int, 'windows': int}
+    """
+    result = {
+        'turns': [],
+        'centroids': [np.asarray(c, dtype=np.float32).ravel() for c in (centroids or [])],
+        'speaker_ids': list(speaker_ids or []),
+        'counts': [int(c) for c in (counts or [])],
+        'new_speakers': 0,
+        'windows': 0,
+    }
+    if audio is None:
+        return result
+    y = np.asarray(audio, dtype=np.float32).ravel()
+    if y.size == 0:
+        return result
+    if sr != DEFAULT_SR:
+        from modules.audio_io import resample
+
+        y = resample(y, sr, DEFAULT_SR)
+        sr = DEFAULT_SR
+
+    if regions is None:
+        regions = detect_speech_regions(y, sr=sr)
+    windows, embeddings = extract_embeddings(y, sr, regions=regions, use_model=use_model,
+                                             min_model_windows=1)
+    result['windows'] = len(windows)
+    if len(windows) == 0 or len(embeddings) == 0:
+        return result
+
+    if max_speakers is None:
+        max_speakers = MAX_SPEAKERS
+        try:
+            from config import Config
+            max_speakers = int(Config.SPEAKER_MAX_SPEAKERS)
+        except Exception:
+            pass
+    max_speakers = max(1, int(max_speakers))
+
+    cents = result['centroids']
+    ids = result['speaker_ids']
+    cnts = result['counts']
+    if cents and np.asarray(embeddings).shape[-1] != len(cents[0]):
+        # 声纹模型中途不可用会退回 MFCC（维度不同），与已有质心无法比较：
+        # 本批不更新标签，保留既有说话人结果，避免维度不一致直接报错。
+        print(f'[说话人分离] 增量嵌入维度 {np.asarray(embeddings).shape[-1]} 与已有质心 '
+              f'{len(cents[0])} 不一致，跳过本批归属')
+        return result
+    cents = [c / max(float(np.linalg.norm(c)), 1e-8) for c in cents]
+    if len(cnts) < len(cents):
+        cnts.extend([0] * (len(cents) - len(cnts)))
+    while len(ids) < len(cents):
+        ids.append(_next_speaker_id(ids))
+
+    labels = []
+    for row in embeddings:
+        emb = np.asarray(row, dtype=np.float32).ravel()
+        norm = float(np.linalg.norm(emb))
+        if norm < 1e-8:
+            emb = np.zeros_like(emb)
+        else:
+            emb = emb / norm
+        if cents:
+            sims = np.asarray([float(emb @ c) for c in cents], dtype=np.float32)
+            best = int(np.argmax(sims))
+            sim = float(sims[best])
+        else:
+            best, sim = -1, -1.0
+
+        if cents and (sim >= similarity_threshold or len(cents) >= max_speakers):
+            count = cnts[best] if best < len(cnts) else 0
+            merged = cents[best] * count + emb
+            merged_norm = float(np.linalg.norm(merged))
+            if merged_norm > 1e-8:
+                cents[best] = merged / merged_norm
+            if best < len(cnts):
+                cnts[best] = count + 1
+            labels.append(ids[best])
+        else:
+            speaker = _next_speaker_id(ids)
+            ids.append(speaker)
+            cents.append(emb.copy())
+            cnts.append(1)
+            labels.append(speaker)
+            result['new_speakers'] += 1
+
+    # 连续同说话人的窗口合成一段（与 _windows_to_turns 相同的合并规则）
+    raw_turns = []
+    for (start, end), label in zip(windows, labels):
+        start = float(start)
+        end = float(end)
+        if (raw_turns and raw_turns[-1]['speaker'] == label
+                and start - raw_turns[-1]['end'] <= 0.6):
+            raw_turns[-1]['end'] = round(end, 2)
+        else:
+            raw_turns.append({'start': round(start, 2), 'end': round(end, 2),
+                              'speaker': label})
+
+    # 吸收过短段（<0.4s），避免实时标签碎片化
+    turns = []
+    for turn in raw_turns:
+        if turns and turn['end'] - turn['start'] < 0.4:
+            turns[-1]['end'] = turn['end']
+        elif turns and turns[-1]['end'] - turns[-1]['start'] < 0.4:
+            previous = turns.pop()
+            turns.append({'start': previous['start'], 'end': turn['end'],
+                          'speaker': turn['speaker']})
+        else:
+            turns.append(turn)
+
+    result['turns'] = turns
+    result['centroids'] = cents
+    result['speaker_ids'] = ids
+    result['counts'] = cnts
+    return result
 
 
 def evaluate(reference, hypothesis):

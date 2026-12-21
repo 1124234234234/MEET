@@ -60,6 +60,13 @@ class Config:
     REALTIME_MIN_PAUSE_SECONDS = _env_float('REALTIME_MIN_PAUSE_SECONDS', 0.25)
     REALTIME_SPEAKER_REFRESH_SECONDS = _env_float('REALTIME_SPEAKER_REFRESH_SECONDS', 15.0)
 
+    # 实时会话稳定性（长会议 / 异常退出场景）：
+    #   REALTIME_SESSION_IDLE_SECONDS  录音中没有新音频超过这么久就自动清理并删除半截录音
+    #                                  （默认 30 分钟；<=0 关闭自动清理）
+    #   REALTIME_MAX_SESSIONS          同时存在的实时会话上限，超出拒绝新会话
+    REALTIME_SESSION_IDLE_SECONDS = _env_float('REALTIME_SESSION_IDLE_SECONDS', 1800.0)
+    REALTIME_MAX_SESSIONS = int(os.environ.get('REALTIME_MAX_SESSIONS', '16') or 16)
+
     # 说话人分离的自动估计人数上限（普通会议不超过 6 人；大型会议可调大）
     SPEAKER_MAX_SPEAKERS = int(os.environ.get('SPEAKER_MAX_SPEAKERS', '6') or 6)
     # 说话人嵌入来源：auto = 有本地 CAM++ 模型就用它，否则退回 MFCC；mfcc = 强制 MFCC

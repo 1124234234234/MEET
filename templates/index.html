@@ -1920,7 +1920,7 @@
             tbody.innerHTML = meetings.map(m => `
                 <tr>
                     <td>${m.id}</td>
-                    <td>${m.title}</td>
+                    <td>${escapeHtml(m.title)}</td>
                     <td>${new Date(m.date).toLocaleString()}</td>
                     <td>${Math.round((m.duration || 0) / 60)}分钟</td>
                     <td>${m.total_score != null ? `<span class="score-badge score-${getScoreClass(m.score_level)}">${m.total_score}</span>` : '--'}</td>
@@ -1928,6 +1928,7 @@
                     <td>
                         <div class="actions">
                             <button class="btn btn-secondary" onclick="viewMeeting(${m.id})">查看</button>
+                            ${m.status === 'failed' ? `<button class="btn btn-primary" onclick="reanalyzeMeeting(${m.id}, this)">重新分析</button>` : ''}
                             <button class="btn btn-primary" onclick="editMeeting(${m.id})">编辑</button>
                             <button class="btn btn-danger" onclick="deleteMeeting(${m.id})">删除</button>
                         </div>
@@ -2017,7 +2018,10 @@
                     <h4>基本信息</h4>
                     <p>日期: ${new Date(data.date).toLocaleString()}</p>
                     <p>时长: ${Math.round(data.duration / 60)}分钟</p>
-                    <p>状态: ${data.status === 'finished' ? '已完成' : data.status}</p>
+                    <p>状态: ${data.status === 'finished' ? '已完成' : data.status === 'processing' ? '处理中' : data.status === 'failed' ? '失败' : escapeHtml(data.status || '未知')}
+                        ${data.status === 'failed' ? `<button class="btn btn-primary" style="padding:2px 10px; font-size:12px; margin-left:8px;" onclick="reanalyzeMeeting(${data.id}, this)">重新分析</button>` : ''}
+                        ${data.status === 'processing' ? '<span style="color:#999; font-size:12px; margin-left:8px;">（分析完成后刷新列表查看）</span>' : ''}
+                    </p>
                 </div>
                 ${overviewHtml}
                 <div style="margin-bottom:20px;">
@@ -2059,6 +2063,27 @@
             const result = await response.json();
             alert(result.message);
             loadMeetingList();
+        }
+
+        // 分析失败/被中断的会议：用原始音频重新分析（后端会清空旧转写与合规结果）
+        async function reanalyzeMeeting(id, button) {
+            if (!confirm('重新分析会用原始音频重新识别并覆盖现有的摘要、转写与合规结果，确定继续吗？')) return;
+            if (button) { button.disabled = true; button.textContent = '已提交...'; }
+            try {
+                const response = await fetch(`${API_BASE}/meetings/${id}/reanalyze`, { method: 'POST' });
+                const result = await response.json().catch(() => ({}));
+                if (!response.ok) {
+                    throw new Error(result.message || `请求失败（${response.status}）`);
+                }
+                if (currentMeetingId === id) closeModal();
+                alert(result.message || '已开始重新分析');
+                loadMeetingList();
+                // 分析需要几十秒：稍后自动刷新列表，让状态变化能被看到
+                setTimeout(loadMeetingList, 5000);
+            } catch (error) {
+                alert('重新分析失败：' + (error.message || error));
+                if (button) { button.disabled = false; button.textContent = '重新分析'; }
+            }
         }
 
         async function addKnowledgeItem() {

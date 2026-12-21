@@ -447,7 +447,7 @@ python reanalyze_minutes.py --dry-run         # 先看会变多少，不写库
 ## 八、测试
 
 ```bash
-python tests/run_all_tests.py                  # 全部测试（16 个文件，约 15 分钟）
+python tests/run_all_tests.py                  # 全部测试（17 个文件，约 15 分钟）
 python tests/run_all_tests.py --with-text-models  # 连大模型摘要一起测（更吃内存）
 python tests/run_all_tests.py --quick          # 只跑语音链路与实时转写
 python tests/test_minutes_quality.py           # 纪要结构/待办/决议/数字校验（不加载模型）
@@ -457,6 +457,7 @@ python tests/test_topic_drift.py               # 合规“偏离主题”语义�
 python tests/test_score_stability.py           # 合规评分稳定性（偏差不扣分、取整同分；不加载模型）
 python tests/test_realtime_segmentation.py     # 实时转写分段/时延参数（不加载模型）
 python tests/test_summary_refinement.py        # 实时会议后台摘要优化（不加载模型）
+python tests/test_long_audio_stability.py      # 录音落盘/增量说话人/会话清理/中断恢复
 python tests/test_voice_pipeline.py            # 语音链路量化评测（含 CER / 混淆率）
 python tests/test_voice_pipeline.py --quick     # 跳过需要加载模型的重型用例
 python tests/test_realtime_accuracy.py         # 实时链路 CER（按浏览器分块回放音频）
@@ -522,8 +523,20 @@ python tests/make_ground_truth_audio.py        # 重新生成带标注的测试�
   轮廓系数定人数；模型缺失时自动退回 MFCC 特征（`SPEAKER_EMBED_MODEL=mfcc` 可
   强制，`auto` 为默认）。聚类后做“簇质心重指派”精修并把边界碎片并回最近簇；
   同声线变调音频由音高二次判断兜底。人数上限可用 `SPEAKER_MAX_SPEAKERS` 调整
-  （默认 6 人）。实时转写的增量说话人标注用 MFCC 快速刷新，会议结束后的
-  正式分析用 CAM++ 重跑，以最终结果为准。
+  （默认 6 人）。实时转写的增量说话人标注同样用 CAM++ 声纹（只算新增音频，
+  与已有簇质心余弦相似度 ≥0.5 归入该说话人，否则新建），会议结束后的正式分析
+  再用凝聚聚类重跑，以最终结果为准。
+- **长会议稳定性**：
+  - 录音边录边写盘（`_AudioSpool`），内存只保留尚未识别的当前缓冲，整场录音
+    不再囤在内存里（旧实现 1 小时约 230MB）；
+  - 实时说话人标注在后台线程只处理新增的一段音频，不再每次把整场录音重算；
+    停止时短录音（≤4 分钟）做一次全量 `CAM++` 校准，长录音保留增量结果，等后台
+    完整分析写入最终标签；
+  - 未停止的实时会话闲置超过 `REALTIME_SESSION_IDLE_SECONDS`（默认 1800 秒）自动
+    清理并删除半截录音，同时存在的会话数上限 `REALTIME_MAX_SESSIONS`（默认 16）；
+  - 服务启动时 `startup_recovery.recover_interrupted_meetings` 把上次遗留的
+    `processing` 会议标成 `failed` 并写明中断原因，页面历史列表/详情提供
+    「重新分析」按钮（`POST /api/meetings/<id>/reanalyze`）。
 - **实时转写停止后的分析 / 上传分析**：两种入口都先返回完整分析结果（重转写 +
   CAM++ 说话人分离 + 合规检查，实测约 20~30 秒；上传 70 秒录音实测 12.6 秒），
   其中摘要是抽取式快速版；大模型摘要（CPU 约 1~2 分钟）与纪要改写随后在后台

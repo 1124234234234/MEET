@@ -621,16 +621,19 @@ def realtime_start():
         knowledge_items = KnowledgeBase.query.filter_by(status='active').all()
         score_weights = resolve_score_weights()
 
-    session = realtime_api.start_session(
-        upload_folder=app.config['UPLOAD_FOLDER'],
-        language=data.get('language') or 'zh',
-        sample_rate=sample_rate,
-        meeting_title=data.get('meeting_title'),
-        hotwords=data.get('hotwords'),
-        enable_compliance=enable_compliance,
-        knowledge_items=knowledge_items,
-        score_weights=score_weights,
-    )
+    try:
+        session = realtime_api.start_session(
+            upload_folder=app.config['UPLOAD_FOLDER'],
+            language=data.get('language') or 'zh',
+            sample_rate=sample_rate,
+            meeting_title=data.get('meeting_title'),
+            hotwords=data.get('hotwords'),
+            enable_compliance=enable_compliance,
+            knowledge_items=knowledge_items,
+            score_weights=score_weights,
+        )
+    except realtime_api.SessionLimitError as exc:
+        return jsonify({'code': 429, 'message': str(exc)}), 429
     return jsonify({'code': 200, 'message': '会话已开始', 'data': session})
 
 
@@ -761,6 +764,55 @@ def delete_meeting(meeting_id):
 
     analysis_progress.pop(meeting_id, None)
     return jsonify({'code': 200, 'message': '删除成功'})
+
+
+@app.route('/api/meetings/<int:meeting_id>/reanalyze', methods=['POST'])
+def reanalyze_meeting(meeting_id):
+    """
+    重新分析一场会议（上次分析失败、被中断后重试）。
+
+    用该会议保存的原始音频重新走一遍完整分析链路；旧的转写与合规结果会被清空，
+    分析完成后重新写入。音频文件不存在或会议正在分析中时返回 409。
+    """
+    meeting = Meeting.query.get_or_404(meeting_id)
+    if meeting.status == 'processing':
+        return jsonify({'code': 409, 'message': '该会议正在分析中，请等待完成后再试'}), 409
+    audio_path = meeting.audio_path
+    if not audio_path or not os.path.exists(audio_path):
+        return jsonify({
+            'code': 409,
+            'message': '原始音频文件不存在，无法重新分析（可能已被清理或移动）',
+        }), 409
+
+    Transcription.query.filter_by(meeting_id=meeting_id).delete()
+    ComplianceReport.query.filter_by(meeting_id=meeting_id).delete()
+    meeting.status = 'processing'
+    meeting.total_score = None
+    meeting.score_level = None
+    db.session.commit()
+
+    analysis_progress[meeting_id] = {'progress': 0, 'message': '已排入重新分析...'}
+    try:
+        socketio.emit('analysis_progress', {
+            'meeting_id': meeting_id, 'progress': 0, 'message': '已排入重新分析...',
+        })
+    except Exception:
+        pass
+
+    thread = threading.Thread(
+        target=_process_meeting_async,
+        args=(meeting_id, audio_path, True, True),
+        daemon=True,
+        name=f'reanalyze-{meeting_id}',
+    )
+    thread.start()
+    print(f'Meeting {meeting_id}: 已按用户请求重新分析')
+    return jsonify({
+        'code': 200,
+        'message': '已开始重新分析',
+        'data': {'meeting_id': meeting_id, 'status': 'processing'},
+    })
+
 
 @app.route('/api/knowledge-base', methods=['GET'])
 def get_knowledge_base():
@@ -1823,6 +1875,14 @@ def main():
     display_host = '127.0.0.1' if host in ('0.0.0.0', '::') else host
     scheme = 'https' if ssl_context else 'http'
     print(f'\n服务已启动，请在浏览器打开: {scheme}://{display_host}:{port}\n')
+
+    # 上次异常退出时遗留的「处理中」会议不会自己恢复：启动时标成失败并允许重跑
+    try:
+        from modules import startup_recovery
+
+        startup_recovery.recover_interrupted_meetings(app)
+    except Exception as exc:
+        print(f'[启动恢复] 执行失败（不影响服务启动）: {exc}')
 
     preload_models_async()
 

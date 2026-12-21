@@ -31,11 +31,138 @@ import threading
 import uuid
 
 import numpy as np
+import soundfile as sf
 
 from modules.audio_io import DEFAULT_SR, save_wav
 from modules.meeting_store import save_meeting
 
 transcribers = {}
+
+
+class _AudioSpool:
+    """
+    录音缓冲：边录边把采样点写进 WAV 文件，内存里不再保存整场录音。
+
+    旧实现把所有音频块留在 all_audio_data 列表里，录一小时常驻两百多兆，
+    而且每次刷新说话人都要把整段重新拼接、重算。现在每块音频只经过这里
+    落盘（每次追加一小段，文件头随之更新），内存里只留尚未识别的当前缓冲。
+    未配置音频路径（单元测试等场景）或写盘失败时，退回内存列表兜底。
+    """
+
+    def __init__(self, path, sr):
+        self.path = path
+        self.sr = int(sr)
+        self.samples = 0
+        self._file_samples = 0
+        self._memory = []
+        self._has_file = False
+        self._closed = False
+        self._lock = threading.Lock()
+        if path:
+            try:
+                parent = os.path.dirname(os.path.abspath(path))
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                with sf.SoundFile(path, mode='w', samplerate=self.sr,
+                                  channels=1, subtype='PCM_16'):
+                    pass
+                self._has_file = True
+            except Exception as exc:
+                print(f'[实时转写] 无法创建录音文件，退回内存缓冲: {exc}')
+                self._has_file = False
+
+    @property
+    def on_disk(self):
+        return self._has_file
+
+    def append(self, chunk):
+        chunk = np.asarray(chunk, dtype=np.float32).ravel()
+        if chunk.size == 0:
+            return
+        with self._lock:
+            if self._closed:
+                return
+            if self._has_file:
+                try:
+                    with sf.SoundFile(self.path, mode='r+') as handle:
+                        handle.seek(0, 2)
+                        handle.write(chunk)
+                    self._file_samples += int(chunk.size)
+                    self.samples += int(chunk.size)
+                    return
+                except Exception as exc:
+                    print(f'[实时转写] 写入录音文件失败，后续音频退回内存: {exc}')
+                    self._has_file = False
+            self._memory.append(chunk.astype(np.float32).copy())
+            self.samples += int(chunk.size)
+
+    def read_range(self, start_seconds, end_seconds):
+        """取回 [start, end) 的音频副本（磁盘部分是整场录音的前缀）。"""
+        sr = self.sr
+        with self._lock:
+            total = self.samples
+            file_n = min(self._file_samples, total)
+            start = max(0, min(total, int(round(float(start_seconds) * sr))))
+            end = max(start, min(total, int(round(float(end_seconds) * sr))))
+            memory_chunks = list(self._memory)
+            has_file = self._has_file
+            path = self.path
+        if end <= start:
+            return np.zeros(0, dtype=np.float32)
+        parts = []
+        file_end = min(end, file_n)
+        if has_file and file_end > start:
+            try:
+                with sf.SoundFile(path, mode='r') as handle:
+                    handle.seek(start)
+                    data = handle.read(frames=file_end - start, dtype='float32',
+                                       always_2d=True)
+                parts.append(np.asarray(data[:, 0], dtype=np.float32))
+            except Exception as exc:
+                print(f'[实时转写] 读取录音文件失败: {exc}')
+                parts.append(np.zeros(file_end - start, dtype=np.float32))
+        if end > file_n and memory_chunks:
+            memory_start = max(start, file_n) - file_n
+            memory_end = end - file_n
+            all_memory = np.concatenate(memory_chunks)
+            piece = all_memory[memory_start:memory_end]
+            if len(piece):
+                parts.append(piece.astype(np.float32))
+        if not parts:
+            return np.zeros(0, dtype=np.float32)
+        return np.concatenate(parts)
+
+    def ensure_file(self):
+        """确保全部采样点都落到 path（此前退回内存的部分在这里补写一次）。"""
+        if not self.path or self.samples == 0:
+            return None
+        with self._lock:
+            if self._has_file and self._file_samples >= self.samples:
+                return self.path
+            if not self._memory:
+                return self.path if self._has_file else None
+            audio = np.concatenate(self._memory)
+            try:
+                if self._has_file and self._file_samples > 0:
+                    with sf.SoundFile(self.path, mode='r+') as handle:
+                        handle.seek(self._file_samples)
+                        handle.write(audio)
+                    self._file_samples += int(audio.size)
+                else:
+                    save_wav(self.path, audio, self.sr)
+                    self._file_samples = int(audio.size)
+                self._has_file = True
+                self._memory = []
+                return self.path
+            except Exception as exc:
+                print(f'[实时转写] 补写录音文件失败: {exc}')
+                return None
+
+    def close(self):
+        """释放内存缓冲（不再接收音频）。磁盘上的文件由调用方决定保留或删除。"""
+        with self._lock:
+            self._closed = True
+            self._memory = []
 
 # 连续静音超过该时长即认为一段话说完，立刻送识别。0.35 秒太短：一句话中间的
 # 换气、语气停顿都会被当成句尾，实测把讲解切成 0.3~1 秒的碎片。
@@ -96,9 +223,9 @@ def _speaker_refresh_interval(recorded_seconds, base_seconds):
     """
     实时说话人标注的刷新间隔随录音时长自适应增长。
 
-    刷新要对「已经录到的全部音频」重算一次声纹，录音越长单次越贵（近似 O(n)），
-    固定 15 秒会在长会议里越刷越频繁。10 分钟之后间隔放大为 min(120s, 时长/10)：
-    1 小时会议每 2 分钟刷一次，现场观感不变、总计算量大幅下降。
+    增量刷新只处理上次之后的新音频（开销与新增时长成正比），间隔放大是为了减少
+    频繁重标带来的标签抖动与线程切换：10 分钟之后间隔放大为 min(120s, 时长/10)，
+    1 小时会议每 2 分钟刷一次，现场观感不变。
     """
     if recorded_seconds <= 300:
         return base_seconds
@@ -119,11 +246,12 @@ class FunASRRealtimeTranscriber:
 
         self.buffer = []
         self.audio_file_path = audio_file_path
-        self.all_audio_data = []
         # 采集端实际采样率：浏览器可能给到 44100/48000，若一律按 16000 解释，
         # 静音断句阈值、录音时长、分句时间戳都会按错误比例计算。
         # 这里按真实采样率累积，识别时由引擎内部重采样到 16k。
         self.sr = int(sample_rate or DEFAULT_SR)
+        # 边录边写盘：内存只保留尚未识别的当前缓冲（见 _AudioSpool）
+        self.spool = _AudioSpool(audio_file_path, self.sr)
 
         # 实时参数：默认取 config 的环境变量配置（见 Config.REALTIME_*），
         # 配置读不到时退回模块常量，保证离线/测试路径也能直接实例化。
@@ -159,8 +287,17 @@ class FunASRRealtimeTranscriber:
         self.level_history = []
         # 上次在软目标处寻找切点时的缓冲长度
         self.last_target_check = 0.0
-        # 说话人标注（实时增量）：已刷新到的音频长度、当前刷新出的说话人分段
-        self.speaker_refresh_seconds = 0.0
+        # 说话人标注（实时增量、后台线程）：已处理到的音频长度、累计的簇质心与
+        # 说话人编号、当前刷新出的说话人分段；停止收尾时会再做一次全量校准。
+        self.speaker_processed_seconds = 0.0
+        self.speaker_refresh_requested_seconds = 0.0
+        self.speaker_centroids = []
+        self.speaker_ids = []
+        self.speaker_counts = []
+        self._speaker_thread = None
+        self._speaker_lock = threading.Lock()
+        self._finalizing = False
+        self.stopped = False
         self.speaker_segments = []
 
     def _current_target_seconds(self):
@@ -171,47 +308,132 @@ class FunASRRealtimeTranscriber:
 
     # ---------- 说话人（实时增量标注） ----------
 
-    def _refresh_speaker_labels(self, force=False):
+    def _relabel_history_from_turns(self, turns):
+        """用给定的说话人时间段刷新所有已出分句的说话人标签。"""
+        from modules import speaker_diarization
+
+        labelled = speaker_diarization.assign_speakers_to_segments(
+            [dict(segment) for segment in self.transcription_history], turns)
+        for target, updated in zip(self.transcription_history, labelled):
+            target['speaker'] = updated.get('speaker') or target.get('speaker')
+
+    def _request_speaker_refresh(self):
         """
-        对「已经录到的全部音频」重跑一次说话人分离，并刷新所有已出分句的说话人。
+        请求在后台对「上次处理之后的新音频」做一次增量说话人归属。
 
-        为什么这样做：边说边转的时候只有一小段缓冲，声纹特征太少、判不准；
-        但整段录音累积起来之后，用与停止后完全相同的离线算法（1.5s 窗口池化 +
-        余弦聚类 + 轮廓系数定人数）就能得到与最终结果一致的标注 —— 实测
-        未知说话人时不再全部显示 SPEAKER_00，用户录到一半就能看出几个人在说话。
-
-        代价：每次刷新要重算整段音频的声纹特征（1 分钟音频约 0.2~0.3s），
-        因此按 SPEAKER_REFRESH_SECONDS 间隔触发，而不是每块都算。
+        旧实现每次都在请求线程里把整场录音重算一遍（录音越长越慢，还会挡住
+        出字）。现在每次只处理新增的一段（CAM++ 声纹，只算新音频），在独立
+        线程里运行；已出分句的说话人标签会随下一次实时结果里的 `history`
+        更新。停止收尾时对短录音再做一次全量校准（长录音保留增量结果，等
+        后台完整分析用 CAM++ 凝聚聚类给出最终标签）。
         """
-        if not self.transcription_history or not self.all_audio_data:
-            return False
-        recorded = sum(len(chunk) for chunk in self.all_audio_data) / self.sr
-        interval = _speaker_refresh_interval(recorded, self.speaker_refresh_seconds_base)
-        if not force and recorded - self.speaker_refresh_seconds < interval:
-            return False
-        if not force and recorded < SPEAKER_MIN_SECONDS:
-            return False
+        with self._speaker_lock:
+            if self._finalizing or not self.transcription_history:
+                return False
+            recorded = self.duration_seconds()
+            if recorded <= 0 or recorded < SPEAKER_MIN_SECONDS:
+                return False
+            interval = _speaker_refresh_interval(recorded, self.speaker_refresh_seconds_base)
+            if recorded - self.speaker_refresh_requested_seconds < interval:
+                return False
+            if self._speaker_thread is not None and self._speaker_thread.is_alive():
+                return False
+            self.speaker_refresh_requested_seconds = recorded
+            worker = threading.Thread(target=self._speaker_refresh_worker,
+                                      args=(recorded,), daemon=True,
+                                      name='speaker-refresh')
+            self._speaker_thread = worker
+            worker.start()
+            return True
 
-        self.speaker_refresh_seconds = recorded
+    def _speaker_refresh_worker(self, target_seconds):
+        """后台线程：只对 [speaker_processed_seconds, target_seconds) 的新音频做增量归属。"""
         try:
+            start = self.speaker_processed_seconds
+            if target_seconds - start < 0.2:
+                return
+            audio = self.spool.read_range(start, target_seconds)
+            if audio.size == 0:
+                return
             from modules import speaker_diarization
 
-            audio = np.concatenate(self.all_audio_data)
-            # 实时增量标注用 MFCC 特征（快，几十毫秒级）；最终会议分析会再用
-            # CAM++ 声纹模型重跑一遍，停止后以最终结果为准。
-            turns = speaker_diarization.speaker_diarization_simple(
-                audio=audio, sr=self.sr, timeout=60, use_model=False)
-            if not turns:
-                return False
-            self.speaker_segments = turns
-            labelled = speaker_diarization.assign_speakers_to_segments(
-                [dict(segment) for segment in self.transcription_history], turns)
-            for target, updated in zip(self.transcription_history, labelled):
-                target['speaker'] = updated.get('speaker') or target.get('speaker')
-            return True
+            result = speaker_diarization.incremental_diarize(
+                audio=audio, sr=self.sr,
+                centroids=self.speaker_centroids,
+                speaker_ids=self.speaker_ids,
+                counts=self.speaker_counts,
+                use_model=True,
+            )
+            turns = []
+            for turn in result.get('turns') or []:
+                turns.append({
+                    'start': round(float(turn['start']) + start, 2),
+                    'end': round(float(turn['end']) + start, 2),
+                    'speaker': turn['speaker'],
+                })
+            if turns:
+                # 与上一批末尾同说话人且相邻的段合并，保持时间轴连续
+                previous = self.speaker_segments[-1] if self.speaker_segments else None
+                first = turns[0]
+                if (previous and previous.get('speaker') == first['speaker']
+                        and first['start'] - float(previous['end']) <= 0.6):
+                    merged = dict(previous)
+                    merged['end'] = first['end']
+                    turns = [merged] + turns[1:]
+                    self.speaker_segments = self.speaker_segments[:-1] + turns
+                else:
+                    self.speaker_segments.extend(turns)
+            self.speaker_centroids = result.get('centroids') or self.speaker_centroids
+            self.speaker_ids = result.get('speaker_ids') or self.speaker_ids
+            self.speaker_counts = result.get('counts') or self.speaker_counts
+            self.speaker_processed_seconds = target_seconds
+            if turns:
+                self._relabel_history_from_turns(self.speaker_segments)
         except Exception as exc:
-            print(f'[实时转写] 说话人刷新失败: {exc}')
+            print(f'[实时转写] 说话人增量刷新失败: {exc}')
+        finally:
+            with self._speaker_lock:
+                if self._speaker_thread is threading.current_thread():
+                    self._speaker_thread = None
+
+    def _finalize_speaker_labels(self):
+        """停止时校准说话人标注。
+
+        短录音（≤4 分钟）做一次全量 CAM++ 聚类校准，结果更稳；长录音做全量
+        CAM++ 聚类在 CPU 上耗时随录音时长线性增长（1 小时约 3 分钟），会把
+        「停止」请求拖住，因此保留后台增量结果，随后由整段重新分析（同样用
+        CAM++ 凝聚聚类、且不限时）写入最终标签。
+        """
+        with self._speaker_lock:
+            self._finalizing = True
+            worker = self._speaker_thread
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=60)
+        if not self.transcription_history:
             return False
+        duration = self.duration_seconds()
+        if duration <= 0:
+            return False
+        if duration <= 240.0:
+            try:
+                from modules import speaker_diarization
+
+                full_audio = self.spool.read_range(0.0, duration)
+                if full_audio.size == 0:
+                    return False
+                turns = speaker_diarization.speaker_diarization_simple(
+                    audio=full_audio, sr=self.sr, timeout=60, use_model=True)
+                if turns:
+                    self.speaker_segments = turns
+                    self._relabel_history_from_turns(turns)
+                    return True
+            except Exception as exc:
+                print(f'[实时转写] 说话人最终校准失败，保留增量结果: {exc}')
+        if self.speaker_segments:
+            # 长录音：用增量结果重标一次，保证停止时展示的标签是最新的
+            self._relabel_history_from_turns(self.speaker_segments)
+            return True
+        return False
 
     def _history_payload(self):
         """当前全部分句（含最新说话人标注），用于让前端整段刷新。"""
@@ -246,7 +468,8 @@ class FunASRRealtimeTranscriber:
                 return None
 
             self.buffer.append(audio_np)
-            self.all_audio_data.append(audio_np.copy())
+            # 只把当前未识别的音频留在 buffer；整场录音边录边落盘（见 _AudioSpool）
+            self.spool.append(audio_np)
             chunk_rms = float(np.sqrt(np.mean(audio_np ** 2)))
             self.level_history.append(chunk_rms)
             if len(self.level_history) > LEVEL_WINDOW_CHUNKS:
@@ -370,9 +593,9 @@ class FunASRRealtimeTranscriber:
         if segments:
             self.first_result_pending = False
 
-        # 说话人标注（增量）：按间隔对已录音频重跑一次分离，刷新全部分句的说话人。
-        # 这样录制过程中就能看到谁在说，而不是一律显示 SPEAKER_00。
-        speakers_updated = self._refresh_speaker_labels()
+        # 说话人标注（增量、后台）：按间隔只对新增音频做归属，刷新分句的说话人；
+        # 不阻塞本块出字，停止时再全量校准一次。
+        speakers_updated = self._request_speaker_refresh()
 
         text = ''.join(segment['text'] for segment in segments)
 
@@ -463,21 +686,43 @@ class FunASRRealtimeTranscriber:
 
     def duration_seconds(self):
         """按实际采样点计算录音时长（不使用块数估算）。"""
-        total_samples = sum(len(chunk) for chunk in self.all_audio_data)
-        return total_samples / self.sr
+        return self.spool.samples / self.sr
 
     def save_audio_file(self):
-        """把本次会话收到的全部音频写成一个 wav 文件。"""
-        if not self.all_audio_data or not self.audio_file_path:
+        """录音已边录边落盘；这里确保内存兜底部分补写完整，返回 wav 路径。"""
+        if not self.audio_file_path or self.spool.samples <= 0:
             return None
         try:
-            full_audio = np.concatenate(self.all_audio_data)
-            save_wav(self.audio_file_path, full_audio, self.sr)
-            print(f'[实时转写] 音频已保存: {self.audio_file_path}')
-            return self.audio_file_path
+            path = self.spool.ensure_file()
+            if path:
+                print(f'[实时转写] 音频已保存: {path}')
+            return path
         except Exception as exc:
             print(f'[实时转写] 保存音频失败: {exc}')
             return None
+
+    def close(self):
+        """停止会话后台线程并释放缓冲（不删除录音文件）。"""
+        self._finalizing = True
+        worker = getattr(self, '_speaker_thread', None)
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=2)
+        self.buffer = []
+        try:
+            self.spool.close()
+        except Exception:
+            pass
+
+    def cleanup_audio_file(self):
+        """会话被放弃（断开连接或超时清理）时释放缓冲并删除未完成的录音。"""
+        self.close()
+        path = self.audio_file_path
+        if path:
+            try:
+                if os.path.exists(path):
+                    os.remove(path)
+            except OSError as exc:
+                print(f'[实时转写] 清理未完成录音失败: {exc}')
 
     def get_final_result(self):
         """冲刷剩余缓冲并返回最终转写结果。"""
@@ -488,8 +733,8 @@ class FunASRRealtimeTranscriber:
         if self.buffer:
             self._process_buffer('force')
 
-        # 收尾时再刷新一次说话人：保证最终结果里的说话人与整段录音一致
-        self._refresh_speaker_labels(force=True)
+        # 收尾时对整段录音做一次全量说话人校准，保证最终标签与整场录音一致
+        self._finalize_speaker_labels()
 
         transcriptions = [dict(seg) for seg in self.transcription_history]
         full_text = ''.join(seg['text'] for seg in transcriptions)
@@ -520,9 +765,15 @@ def register_socketio_events(socketio):
 
         sid = getattr(request, 'sid', None)
         print(f'[实时转写] 客户端断开: {sid}')
-        # 回收会话，避免长时间运行内存持续增长
-        if sid and sid in transcribers:
-            del transcribers[sid]
+        # 回收会话：若还没点停止就断线，这条半截录音不再有人收尾，
+        # 释放缓冲并删除未完成音频，避免它一直占着内存和磁盘。
+        if sid:
+            transcriber = transcribers.pop(sid, None)
+            if transcriber is not None and not getattr(transcriber, 'stopped', False):
+                try:
+                    transcriber.cleanup_audio_file()
+                except Exception as exc:
+                    print(f'[实时转写] 断线清理失败: {exc}')
 
     @socketio.on('start_transcription')
     def handle_start(data):
@@ -613,6 +864,7 @@ def register_socketio_events(socketio):
             return
 
         transcriber = transcribers[sid]
+        transcriber.stopped = True
         try:
             audio_file_path = transcriber.save_audio_file()
         except Exception as exc:

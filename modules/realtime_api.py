@@ -31,17 +31,74 @@ from modules.funasr_transcriber import FunASRRealtimeTranscriber
 # 会话与结果表
 _sessions = {}
 _results = {}
+_last_active = {}
 _lock = threading.Lock()
 
 # 结果保留时长（秒），过期后清理，避免长时间运行内存增长
 _RESULT_TTL = 3600
 
 
-def _prune():
-    """清理过期结果。"""
-    now = time.time()
+class SessionLimitError(RuntimeError):
+    """实时转写会话数达到上限（REALTIME_MAX_SESSIONS）。"""
+
+
+def _idle_session_seconds():
+    """录音会话多久没有新音频就自动清理（<=0 表示不清理）。"""
+    try:
+        from config import Config
+        return float(getattr(Config, 'REALTIME_SESSION_IDLE_SECONDS', 1800) or 0)
+    except Exception:
+        return 1800.0
+
+
+def _max_sessions():
+    """同时存在的实时会话上限。"""
+    try:
+        from config import Config
+        return max(1, int(getattr(Config, 'REALTIME_MAX_SESSIONS', 16) or 16))
+    except Exception:
+        return 16
+
+
+def _prune(now=None):
+    """
+    清理过期结果，以及「长时间不再有新音频」的闲置录音会话。
+
+    为什么需要后者：页面被关掉、浏览器崩溃或断网时，客户端来不及调
+    /api/realtime/discard；旧实现只留在 _sessions 里，没人收尾，半截录音
+    一直占着内存与磁盘。这里按最后活动时间自动清理，并把仍停留在
+    recording 的状态标成失败，让轮询方知道会话已失效。
+    """
+    now = time.time() if now is None else now
     for sid in [k for k, v in _results.items() if now - v.get('updated_at', 0) > _RESULT_TTL]:
         _results.pop(sid, None)
+
+    idle = _idle_session_seconds()
+    abandoned = []
+    if idle > 0:
+        with _lock:
+            for sid in list(_sessions):
+                last = _last_active.get(sid, 0)
+                if now - last > idle:
+                    transcriber = _sessions.pop(sid, None)
+                    _last_active.pop(sid, None)
+                    if transcriber is not None:
+                        abandoned.append(transcriber)
+            for sid in [k for k, v in _results.items()
+                        if v.get('status') == 'recording'
+                        and k not in _sessions
+                        and now - _results[k].get('updated_at', 0) > idle]:
+                _results[sid].update(
+                    status='failed', progress=-1,
+                    message='会话闲置超时，已自动清理（未完成的录音已删除）',
+                    updated_at=now)
+    for transcriber in abandoned:
+        try:
+            transcriber.cleanup_audio_file()
+        except Exception as exc:
+            print(f'[实时转写] 闲置会话清理失败: {exc}')
+    if abandoned:
+        print(f'[实时转写] 已自动清理 {len(abandoned)} 个闲置会话（长时间无新音频）')
 
 
 def _decode_audio(payload):
@@ -57,6 +114,11 @@ def start_session(*, upload_folder, language='zh', sample_rate=DEFAULT_SR,
                   knowledge_items=None, score_weights=None):
     """创建实时转写会话，返回会话信息。"""
     _prune()
+    limit = _max_sessions()
+    with _lock:
+        if len(_sessions) >= limit:
+            raise SessionLimitError(
+                f'实时转写会话数已达上限（{limit}），请先停止不需要的会话或稍后再试')
 
     os.makedirs(upload_folder, exist_ok=True)
     session_id = str(uuid.uuid4())
@@ -79,6 +141,7 @@ def start_session(*, upload_folder, language='zh', sample_rate=DEFAULT_SR,
 
     with _lock:
         _sessions[session_id] = transcriber
+        _last_active[session_id] = time.time()
         _results[session_id] = {
             'status': 'recording',
             'progress': 0,
@@ -103,6 +166,11 @@ def push_chunk(session_id, audio_payload):
     transcriber = _sessions.get(session_id)
     if transcriber is None:
         raise KeyError(session_id)
+    _last_active[session_id] = time.time()
+    # 长会议在录：刷新结果的 updated_at，避免录音超过 _RESULT_TTL 后被当成过期结果删掉
+    entry = _results.get(session_id)
+    if entry is not None:
+        entry['updated_at'] = time.time()
 
     audio_bytes = _decode_audio(audio_payload)
     return transcriber.add_audio_chunk(audio_bytes)
@@ -116,6 +184,7 @@ def stop_session(session_id, *, app, socketio=None, on_done=None):
     返回 (状态字典, meeting_id占位None)。
     """
     transcriber = _sessions.pop(session_id, None)
+    _last_active.pop(session_id, None)
     if transcriber is None:
         raise KeyError(session_id)
 
@@ -252,6 +321,7 @@ def stop_session(session_id, *, app, socketio=None, on_done=None):
 
 def get_result(session_id):
     """查询会话状态与结果。"""
+    _prune()
     entry = _results.get(session_id)
     if entry is None:
         raise KeyError(session_id)
@@ -272,9 +342,10 @@ def active_sessions():
 def discard(session_id):
     """放弃会话（用户中途关闭页面等），清理音频文件。"""
     transcriber = _sessions.pop(session_id, None)
+    _last_active.pop(session_id, None)
     _results.pop(session_id, None)
-    if transcriber and transcriber.audio_file_path and os.path.exists(transcriber.audio_file_path):
+    if transcriber is not None:
         try:
-            os.remove(transcriber.audio_file_path)
-        except OSError:
-            pass
+            transcriber.cleanup_audio_file()
+        except Exception as exc:
+            print(f'[实时转写] 放弃会话清理失败: {exc}')
