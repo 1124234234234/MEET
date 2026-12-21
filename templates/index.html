@@ -1343,6 +1343,8 @@
         let realtimePollTimer = null;
         let realtimeChunkQueue = [];
         let realtimeSending = false;
+        // 录音期间的实时快照轮询定时器（取已定稿分句 + “识别中”预览 + 合规提示）
+        let realtimeLiveTimer = null;
 
         const REALTIME_CHUNK_MS = 500;      // 每 500ms 上传一块音频
         // 停止后等待分析的兜底超时（ms）：整条分析链路（重转写+说话人分离+
@@ -1383,6 +1385,10 @@
                 clearInterval(realtimePollTimer);
                 realtimePollTimer = null;
             }
+            if (realtimeLiveTimer) {
+                clearInterval(realtimeLiveTimer);
+                realtimeLiveTimer = null;
+            }
         }
 
         // 实时转写的分句与合规提示都存下来：说话人标注是「边录边刷新」的，
@@ -1390,27 +1396,42 @@
         // 所以这里不能只往 DOM 里追加。
         let realtimeSegments = [];
         let realtimeAlerts = [];
+        // 后端对“还没说定”的缓冲尾部做预览识别得到的文本：只显示，不落库
+        let realtimePartial = null;
 
         function renderRealtimeTranscript() {
             const el = document.getElementById('realtime-transcription');
             if (!el) {
                 return;
             }
-            if (!realtimeSegments.length && !realtimeAlerts.length) {
+            if (!realtimeSegments.length && !realtimeAlerts.length
+                && !(realtimePartial && realtimePartial.text)) {
                 return;
             }
             const items = [];
             realtimeSegments.forEach((seg) => {
-                const speaker = seg.speaker || 'SPEAKER_00';
+                const speaker = escapeHtml(seg.speaker || 'SPEAKER_00');
                 items.push({
                     time: seg.start ?? 0,
                     order: 1,
                     html: `<p style="margin-bottom:8px;">`
                         + `<span class="speaker-tag">${speaker}</span>`
                         + `<span style="color:#999;font-size:12px;margin-right:6px;">`
-                        + `${formatTime(seg.start ?? 0)}</span>${seg.text}</p>`
+                        + `${formatTime(seg.start ?? 0)}</span>${escapeHtml(seg.text || '')}</p>`
                 });
             });
+            if (realtimePartial && realtimePartial.text) {
+                // 灰色“识别中”：等这句话说定、正式识别完成后会被上面的分句替换
+                items.push({
+                    time: realtimePartial.start ?? 0,
+                    order: 2,
+                    html: `<p style="margin-bottom:8px;opacity:.65;">`
+                        + `<span class="speaker-tag" style="background:#e6f4ff;color:#1677ff;">识别中…</span>`
+                        + `<span style="color:#999;font-size:12px;margin-right:6px;">`
+                        + `${formatTime(realtimePartial.start ?? 0)}</span>`
+                        + `${escapeHtml(realtimePartial.text)}</p>`
+                });
+            }
             realtimeAlerts.forEach((alert) => {
                 items.push({time: alert.time, order: 0, html: alert.html});
             });
@@ -1432,7 +1453,7 @@
                         key: `risk-${time}-${names}`,
                         html: `<p style="margin:0 0 8px 0;padding:6px 8px;border-radius:4px;`
                             + `background:#fff2f0;border-left:3px solid #ff4d4f;color:#cf1322;font-size:13px;">`
-                            + `⚠ 风险提示（${formatTime(time)}）：${names}</p>`
+                            + `⚠ 风险提示（${formatTime(time)}）：${escapeHtml(names)}</p>`
                     });
                 }
                 if (alert.covered_points && alert.covered_points.length > 0) {
@@ -1443,7 +1464,7 @@
                         key: `point-${pointTime}-${names}`,
                         html: `<p style="margin:0 0 8px 0;padding:6px 8px;border-radius:4px;`
                             + `background:#f6ffed;border-left:3px solid #52c41a;color:#237804;font-size:13px;">`
-                            + `✓ 已覆盖要点（${formatTime(pointTime)}）：${names}</p>`
+                            + `✓ 已覆盖要点（${formatTime(pointTime)}）：${escapeHtml(names)}</p>`
                     });
                 }
             });
@@ -1487,6 +1508,48 @@
         function resetRealtimeTranscript() {
             realtimeSegments = [];
             realtimeAlerts = [];
+            realtimePartial = null;
+        }
+
+        // 用后端实时快照整段刷新：已定稿分句（含最新说话人）、未定稿预览、合规提示
+        function applyRealtimeLive(live) {
+            if (!live) return;
+            if (Array.isArray(live.history)) {
+                realtimeSegments = live.history.map((seg) => ({
+                    text: seg.text,
+                    speaker: seg.speaker,
+                    start: seg.start,
+                    end: seg.end,
+                }));
+            }
+            realtimePartial = live.partial || null;
+            if (Array.isArray(live.compliance)) {
+                collectRealtimeAlerts(live.compliance);
+            }
+            renderRealtimeTranscript();
+        }
+
+        // 录音期间单独轮询“实时快照”：与音频上传互不阻塞，识别慢也能立刻看到识别中预览
+        function startRealtimeLivePolling() {
+            if (realtimeLiveTimer) {
+                clearInterval(realtimeLiveTimer);
+                realtimeLiveTimer = null;
+            }
+            realtimeLiveTimer = setInterval(async () => {
+                const sid = realtimeSessionId;
+                if (!sid) return;
+                try {
+                    const resp = await fetch(`${API_BASE}/realtime/result/${sid}`);
+                    if (!resp.ok) return;
+                    const data = (await resp.json()).data || {};
+                    if (sid !== realtimeSessionId) return;
+                    if (data.status === 'recording' && data.live) {
+                        applyRealtimeLive(data.live);
+                    }
+                } catch (e) {
+                    // 网络抖动：下一轮再试，不打断录音
+                }
+            }, 800);
         }
 
         function pcmToBase64(inputData) {
@@ -1591,6 +1654,8 @@
 
                 // 定时把队列里的音频块发上去（避免每个 4096 帧回调都发一次请求）
                 realtimeTimer = setInterval(flushRealtimeQueue, REALTIME_CHUNK_MS);
+                // 识别由后端后台队列完成；这里单独轮询实时快照来刷新文字与预览
+                startRealtimeLivePolling();
 
                 document.getElementById('realtime-start-btn').disabled = true;
                 document.getElementById('realtime-stop-btn').disabled = false;

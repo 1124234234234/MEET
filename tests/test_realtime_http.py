@@ -74,6 +74,23 @@ def run_session(client, wav, sample_rate, title, chunk_seconds=0.5):
         if data and data.get('segments'):
             produced += len(data['segments'])
 
+    # 上传与识别已解耦：chunk 接口只回执“已入队”，识别在后台队列完成。
+    # 这里轮询录音中的实时快照（live.history），等后台把定稿分句算出来，
+    # 统计推流期间产出的分句数（同时验证 live 快照可用），最多等 120 秒。
+    deadline = time.time() + 120
+    while time.time() < deadline:
+        resp = client.get(f'/api/realtime/result/{session}')
+        if resp.status_code != 200:
+            break
+        data = (resp.get_json() or {}).get('data') or {}
+        live = data.get('live') or {}
+        history = live.get('history') or []
+        if len(history) > produced:
+            produced = len(history)
+        if produced > 0 and not live.get('partial'):
+            break
+        time.sleep(0.5)
+
     stop = client.post('/api/realtime/stop', json={'session_id': session})
     final = poll_result(client, session)
     return {'session_id': session, 'expected': expected}, produced, stop.get_json(), final

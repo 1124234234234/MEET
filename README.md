@@ -195,6 +195,24 @@
 中间结果，整段录音的长单元更准），基于这份文本做完整分析（含说话人分离与合规评分）
 后入库，页面轮询进度直到出结果；若全程没有有效语音，则提示「没有采集到有效语音内容」且不写库。
 
+**更实时的三项改进**（本期）：
+
+- **识别中预览**：定稿的断句条件（停顿 0.6s / 软目标 6s / 硬上限 15s）保持不变以保证准确；
+  没说完的缓冲尾部由后台低频（默认每 1.2s，`REALTIME_INTERIM_SECONDS`）做一次预览识别，
+  只取尾部最多 6 秒（`REALTIME_INTERIM_MAX_SECONDS`），页面上先以灰色「识别中…」行显示，
+  约 1 秒内能看到当前说的话；预览**只展示、不写库、不进分句历史**，定稿后自动被正式分句替换。
+- **上传与识别解耦**：`/api/realtime/chunk` 只把音频放进后台识别队列就立即返回
+  `{accepted: true}`；识别由单独线程按顺序完成，网页不再「发一块、等识别、再发下一块」。
+  录音期间页面每 0.8 秒轮询 `/api/realtime/result/<sid>`，用返回的 `live`
+  （已定稿分句 `history` / 未定稿预览 `partial` / 合规提示 `compliance` / 已录时长 `audio_seconds`）
+  刷新文字、说话人与提示；识别慢也不会堵住上传。停止时后端先等队列清空，再取最终结果。
+- **实时语义合规**：定稿分句除关键词/规则外，用本地 bge-small 向量补充语义比对——
+  必传要点按「标题：要点」与句子的余弦 ≥ 0.60 判覆盖（`REALTIME_SEMANTIC_POINT_THRESHOLD`）；
+  6 条违规话术模板余弦 ≥ 0.80 且**不是**否定/免责/风险提示句时才提示
+  （`REALTIME_SEMANTIC_RISK_THRESHOLD`）。`REALTIME_SEMANTIC_ENABLED=false` 可关闭；
+  向量模型不可用时自动退回关键词+规则。「跑题/离题」仍只在会后判断，避免实时乱跳。
+  带 `source=pattern/semantic`、`similarity`、`matched_template` 的提示项会随 `live`/最终结果返回。
+
 实时链路的准确率有独立评测：`tests/test_realtime_accuracy.py` 按浏览器实际的 500ms
 分块回放带标注音频，实测 **3 人会议 6.06% / 2 人对话 2.05%**（CER，目标 < 10%），
 并验证「纯静音不产生幻觉文本」与「分句时间戳与音频对齐」。
@@ -447,7 +465,7 @@ python reanalyze_minutes.py --dry-run         # 先看会变多少，不写库
 ## 八、测试
 
 ```bash
-python tests/run_all_tests.py                  # 全部测试（17 个文件，约 15 分钟）
+python tests/run_all_tests.py                  # 全部测试（18 个文件，约 15 分钟）
 python tests/run_all_tests.py --with-text-models  # 连大模型摘要一起测（更吃内存）
 python tests/run_all_tests.py --quick          # 只跑语音链路与实时转写
 python tests/test_minutes_quality.py           # 纪要结构/待办/决议/数字校验（不加载模型）
@@ -456,6 +474,7 @@ python tests/test_periodic_report.py           # 日报/周报/月报分桶与�
 python tests/test_topic_drift.py               # 合规“偏离主题”语义检测（假模型，不加载模型）
 python tests/test_score_stability.py           # 合规评分稳定性（偏差不扣分、取整同分；不加载模型）
 python tests/test_realtime_segmentation.py     # 实时转写分段/时延参数（不加载模型）
+python tests/test_realtime_streaming.py        # 上传解耦/识别中预览/实时语义合规（不加载大模型）
 python tests/test_summary_refinement.py        # 实时会议后台摘要优化（不加载模型）
 python tests/test_long_audio_stability.py      # 录音落盘/增量说话人/会话清理/中断恢复
 python tests/test_voice_pipeline.py            # 语音链路量化评测（含 CER / 混淆率）

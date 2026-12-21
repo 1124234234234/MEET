@@ -727,3 +727,29 @@ bge-small-zh-v1.5 句向量余弦相似度；与关键词命中（权重 10 分�
        摘要用例）、test_score_stability.py 10/10（新增）；内联 JS node --check 通过。
      - 说明：两次转写分段数量与起止时间完全一致（9 句），仅个别同音字/语气词不同，
        来自不同进程 CPU 解码的微小浮点差异；会议梗概与合规结论现已对这类抖动不敏感。
+
+58. **实时转写“更实时”三项改进**（2026-12-21）：
+     - 背景（验收视角）：①定稿要等停顿 0.6s 或满 6s/首句 4s、硬上限 15s 才出字；
+       ②浏览器发一块等一块识别返回，识别慢就堵住后续上传；③实时合规只查关键词，
+       “保证不亏本、肯定能赚钱”这类不含关键词的违规话术不提示，也不判必传要点
+       是否讲到（“跑题”仍留会后判断）。
+     - 处理：
+       * 识别中预览：未定稿缓冲尾部低频预览识别（默认每 1.2s、最多取 6s），页面
+         显示灰色「识别中…」行；预览只展示，不写库、不进分句历史，定稿后被正式
+         分句替换；不改变既有断句/准确率口径。
+       * 上传与识别解耦：/api/realtime/chunk 入队即返回 {accepted:true}，后台单线程
+         按序识别；停止时先清空队列再取最终结果；页面录音中每 0.8s 轮询 result 的
+         live 快照（已定稿分句 + 预览 + 合规 + 已录时长）刷新界面。
+       * 实时语义合规：用本地 bge-small 向量做必传要点语义覆盖（“标题：要点”余弦
+         ≥0.60）与 6 条违规话术模板匹配（余弦 ≥0.80 且非否定/免责/风险提示句）；
+         风险项带 source=pattern/semantic、similarity、matched_template；模型不可用
+         或 REALTIME_SEMANTIC_ENABLED=false 时回退关键词+规则。
+       * 配置：REALTIME_INTERIM_SECONDS、REALTIME_INTERIM_MAX_SECONDS、
+         REALTIME_SEMANTIC_ENABLED、REALTIME_SEMANTIC_POINT_THRESHOLD（0.60）、
+         REALTIME_SEMANTIC_RISK_THRESHOLD（0.80）。
+     - 验证：新增 test_realtime_streaming.py 42/42 通过（入队 0.001s 对照处理 2s、
+       按序、停止清空、预览不落历史且尾部封顶、live 快照、语义覆盖/模板/否定句/
+       回退）；test_compliance 4/4、test_realtime_segmentation 13/13、
+       test_long_audio_stability 34/34、test_realtime 17/17、
+       test_realtime_http 24/24（改为轮询 live.history 验证推流与入库）；
+       Python 编译与内联 JS 检查通过；文档同步（README/API_DOC/部署说明/技术文档）。

@@ -138,6 +138,8 @@ def start_session(*, upload_folder, language='zh', sample_rate=DEFAULT_SR,
         hotwords=hotwords,
         sample_rate=sample_rate,
     )
+    # HTTP 通道：上传与识别解耦（后台队列），并开启“识别中”预览
+    transcriber.enable_partial = True
 
     with _lock:
         _sessions[session_id] = transcriber
@@ -162,7 +164,7 @@ def start_session(*, upload_folder, language='zh', sample_rate=DEFAULT_SR,
 
 
 def push_chunk(session_id, audio_payload):
-    """接收一块音频并返回识别结果（可能为 None 表示暂无输出）。"""
+    """接收一块音频放入后台识别队列，立即返回（不再等待识别完成）。"""
     transcriber = _sessions.get(session_id)
     if transcriber is None:
         raise KeyError(session_id)
@@ -173,7 +175,7 @@ def push_chunk(session_id, audio_payload):
         entry['updated_at'] = time.time()
 
     audio_bytes = _decode_audio(audio_payload)
-    return transcriber.add_audio_chunk(audio_bytes)
+    return transcriber.queue_audio_chunk(audio_bytes)
 
 
 def stop_session(session_id, *, app, socketio=None, on_done=None):
@@ -188,9 +190,19 @@ def stop_session(session_id, *, app, socketio=None, on_done=None):
     if transcriber is None:
         raise KeyError(session_id)
 
+    # 先把已上传、还在识别队列里的音频处理完，再冲刷最后一段缓冲，
+    # 否则停止前最后几秒的话可能还没进分句历史。
+    try:
+        transcriber.stop_worker(timeout=120.0)
+    except Exception as exc:
+        print(f'[实时转写] 等待识别队列清空失败: {exc}')
     audio_file_path = transcriber.save_audio_file()
     final = transcriber.get_final_result()
     duration = transcriber.duration_seconds()
+    try:
+        transcriber.close()
+    except Exception as exc:
+        print(f'[实时转写] 关闭转写会话失败: {exc}')
 
     info = {
         'audio_file': audio_file_path,
@@ -320,18 +332,26 @@ def stop_session(session_id, *, app, socketio=None, on_done=None):
 
 
 def get_result(session_id):
-    """查询会话状态与结果。"""
+    """查询会话状态与结果；录音中额外返回实时快照（live）供页面刷新。"""
     _prune()
     entry = _results.get(session_id)
     if entry is None:
         raise KeyError(session_id)
-    return {
+    payload = {
         'status': entry['status'],
         'progress': entry['progress'],
         'message': entry['message'],
         'meeting_id': entry['meeting_id'],
         'result': entry['result'],
     }
+    if entry['status'] == 'recording':
+        transcriber = _sessions.get(session_id)
+        if transcriber is not None:
+            try:
+                payload['live'] = transcriber.snapshot_live()
+            except Exception as exc:
+                print(f'[实时转写] 生成实时快照失败: {exc}')
+    return payload
 
 
 def active_sessions():

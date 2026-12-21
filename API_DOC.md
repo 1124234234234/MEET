@@ -442,20 +442,14 @@ Content-Type: application/json
 ```
 
 ```json
-{ "code": 200, "data": { "text": "各位同事，大家好。",
-    "segments": [{ "text": "各位同事，大家好。", "start": 0.0, "end": 2.1, "confidence": 1.0 }],
-    "compliance": [ { "has_risk": true, "risk_keywords": ["保本保收益"],
-                      "risk_items": [ { "keyword": "保本保收益", "severity": "medium",
-                                        "start_time": 12.4, "end_time": 14.8, "text": "…" } ],
-                      "covered_points": [ { "point": "风险告知义务", "keyword": "风险告知",
-                                            "start_time": 23.5, "end_time": 25.8 } ],
-                      "start_time": 12.4, "end_time": 14.8, "alerts": [] } ],
-    "is_final": false } }
+{ "code": 200, "data": { "accepted": true } }
 ```
 
-建议每 0.3~1 秒推送一块（页面实现为每 500ms 汇总一次）。
-`data` 可能为 `null`（这一段还没有识别结果）。
-会话不存在时返回 404。
+建议每 0.3~1 秒推送一块（页面实现为每 500ms 汇总一次）。该接口**入队即返回**：
+识别由后台线程按到达顺序完成，不再在请求里等识别，因此识别慢也不会堵住后续上传。
+`data` 为 `{"accepted": true}` 表示已入队；空块返回 `{"accepted": false, "reason": "empty"}`，
+会话已关闭返回 `{"accepted": false, "reason": "closed"}`；队列满（默认 600 块）返回 500。
+**识别结果不再随 chunk 响应返回**，请通过下面的 `result` 接口取实时快照。会话不存在时返回 404。
 
 **停止并转分析**
 
@@ -486,6 +480,11 @@ GET /api/realtime/result/{session_id}
 { "code": 200, "data": {
     "status": "recording | analyzing | done | failed",
     "progress": 100, "message": "分析完成", "meeting_id": 86,
+    "live": { "history": [ { "text": "…", "start": 0.0, "end": 2.1,
+                             "speaker": "SPEAKER_00", "confidence": 1.0 } ],
+              "partial": { "text": "正在说的这句…", "start": 12.4, "end": 14.0 },
+              "compliance": [ { "has_risk": true, "risk_keywords": ["保本保收益"] } ],
+              "audio_seconds": 14.2 },
     "result": { "text": "…", "transcriptions": [], "summary": "…", "keywords": [],
                 "topics": [], "sentiment": {}, "action_items": [], "decisions": [],
                 "compliance_report": {}, "audio_quality": {} } } }
@@ -494,6 +493,11 @@ GET /api/realtime/result/{session_id}
 - 全程没有有效语音时 `status` 为 `failed`，`meeting_id` 为 `null`，不会产生空会议记录
 - 结果保留 1 小时，过期后返回 404
 - `result` 仅在 `status=done` 时非空
+- 仅 `status=recording` 时带 `live`（实时快照，供页面每 0.8 秒轮询刷新）：
+  `history` 是已定稿分句（含最新说话人标注），`partial` 是“识别中”预览
+  （只取缓冲尾部最多 6 秒、默认每 1.2 秒更新一次，**不写入分句历史、不参与合规与入库**，
+  没有语音或缓冲不足时为 `null`），`compliance` 是实时合规告警累计，`audio_seconds` 是已录时长。
+  停止时后端会先等后台识别队列把已收到的音频处理完，再用最终结果做整段重识别。
 
 **放弃会话（页面关闭时调用）**
 
@@ -508,9 +512,12 @@ POST /api/realtime/discard
 | --- | --- |
 | `has_risk` | 本段是否命中风险词 |
 | `risk_keywords` | 命中的风险词名（便于直接展示） |
-| `risk_items` | 明细：`keyword` / `severity` / `start_time` / `end_time` / `text` |
-| `covered_points` | 本段覆盖到的必传要点：`point` / `keyword` / `start_time` / `end_time` |
+| `risk_items` | 明细：`keyword` / `severity` / `start_time` / `end_time` / `text`；语义补充项还带 `category`、`source`（`pattern` 规则语义 / `semantic` 话术模板）、`similarity`、`matched_template` |
+| `covered_points` | 本段覆盖到的必传要点：`point` / `keyword` / `start_time` / `end_time`；语义覆盖项还带 `source: "semantic"` 与 `similarity`（与“标题：要点”参照向量的余弦，阈值默认 0.60） |
 | `start_time` / `end_time` | 本段文本的时间范围 |
+
+实时语义补充只在向量模型（bge-small-zh-v1.5）可用且 `REALTIME_SEMANTIC_ENABLED=true` 时启用；
+风险话术模板阈值默认 0.80，否定/免责/风险提示句不会按语义模板误报；模型不可用时退回关键词 + 规则。
 
 ### 4.3 Socket.IO 事件（兼容保留）
 

@@ -67,6 +67,22 @@ class Config:
     REALTIME_SESSION_IDLE_SECONDS = _env_float('REALTIME_SESSION_IDLE_SECONDS', 1800.0)
     REALTIME_MAX_SESSIONS = int(os.environ.get('REALTIME_MAX_SESSIONS', '16') or 16)
 
+    # 实时转写的“识别中”预览与实时语义合规：
+    #   REALTIME_INTERIM_SECONDS        缓冲里的话还没说定时，隔多久先给一行灰色“识别中”
+    #                                   （只做预览，不写入分句历史、不参与合规/落库）
+    #   REALTIME_INTERIM_MAX_SECONDS    预览最多取缓冲尾部这么多秒，避免长缓冲重复识别
+    #   REALTIME_SEMANTIC_ENABLED       定稿的每句话用本地向量模型比对必传要点与风险话术
+    #                                   （关闭或模型不可用时退回关键词/规则级）
+    #   REALTIME_SEMANTIC_POINT_THRESHOLD  句子与“标题：要点”参照向量的余弦 >= 该值视为覆盖
+    #   REALTIME_SEMANTIC_RISK_THRESHOLD   句子与风险话术模板的余弦 >= 该值且是否定/免责句才告警
+    # 阈值依据 2026-12-21 在 bge-small-zh-v1.5 上的标定：正例 0.60~0.92、反例 <=0.543。
+    REALTIME_INTERIM_SECONDS = _env_float('REALTIME_INTERIM_SECONDS', 1.2)
+    REALTIME_INTERIM_MAX_SECONDS = _env_float('REALTIME_INTERIM_MAX_SECONDS', 6.0)
+    REALTIME_SEMANTIC_ENABLED = os.environ.get(
+        'REALTIME_SEMANTIC_ENABLED', 'true').lower() in {'1', 'true', 'yes', 'on'}
+    REALTIME_SEMANTIC_POINT_THRESHOLD = _env_float('REALTIME_SEMANTIC_POINT_THRESHOLD', 0.60)
+    REALTIME_SEMANTIC_RISK_THRESHOLD = _env_float('REALTIME_SEMANTIC_RISK_THRESHOLD', 0.80)
+
     # 说话人分离的自动估计人数上限（普通会议不超过 6 人；大型会议可调大）
     SPEAKER_MAX_SPEAKERS = int(os.environ.get('SPEAKER_MAX_SPEAKERS', '6') or 6)
     # 说话人嵌入来源：auto = 有本地 CAM++ 模型就用它，否则退回 MFCC；mfcc = 强制 MFCC

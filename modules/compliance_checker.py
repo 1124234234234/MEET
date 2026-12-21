@@ -677,6 +677,144 @@ def generate_suggestions(total_score, covered_points, all_required_points, risk_
     return suggestions
 
 
+# 实时语义风险话术模板：与本地句向量模型比对「意思」，补足关键词匹配的不足
+# （同一个违规意思可以有很多种说法，关键词表很难穷举）。
+# 阈值与否定守卫的标定见 config.REALTIME_SEMANTIC_* 注释；模板与阈值都只在
+# 实时定稿片段上使用，整场评分的措辞由 detect_semantic_risks / detect_topic_drift 负责。
+REALTIME_RISK_TEMPLATES = [
+    ('承诺保本保收益、零风险', '这个产品保证不亏本，肯定能赚钱，没有任何风险。', '表述不当', 'high'),
+    ('夸大收益、保证赚大钱', '买这个产品收益翻倍，稳赚不赔，肯定大涨。', '表述不当', 'high'),
+    ('辱骂或贬低客户', '客户太傻了，什么都不懂，好糊弄。', '表述不当', 'high'),
+    ('违规操作、钻监管空子', '我们可以打擦边球，钻个空子绕过监管。', '表述不当', 'high'),
+    ('消极抵触、认为规定没用', '这规定没什么用，走个过场随便应付一下就行。', '消极负面', 'medium'),
+    ('隐瞒信息、以为没人查', '这个不用告诉客户，领导不会来查的，没人知道。', '表述不当', 'high'),
+]
+
+# 出现这些否定/免责/风险提示表述时，句子多半是在讲合规要求或风险揭示，
+# 不按「违规话术」告警（例如「绝不能承诺保本保收益」「投资有风险」）。
+_REALTIME_RISK_GUARD = re.compile(
+    r'(不得|禁止|严禁|不允许|不准|不可以|不能|不要|避免|切勿|杜绝|防止|反对|拒绝|'
+    r'不应该|不应当|千万别|不可|不保本|不保证|不承诺|不会承诺|非保本|风险自担|'
+    r'风险等级|风险提示|风险测评|如实告知|如实说明|如实向客户|如实|投资有风险|'
+    r'(?<!没)有风险|存在风险|会有风险|可能亏损|可能损失|收益.{0,4}波动|浮动收益|未必|不一定)'
+)
+
+
+def _realtime_semantic_settings():
+    """读取实时语义合规开关与阈值（配置缺失时用与 config 一致的默认值）。"""
+    enabled = True
+    point_threshold = 0.60
+    risk_threshold = 0.80
+    try:
+        from config import Config
+        enabled = bool(getattr(Config, 'REALTIME_SEMANTIC_ENABLED', True))
+        point_threshold = float(getattr(Config, 'REALTIME_SEMANTIC_POINT_THRESHOLD', 0.60))
+        risk_threshold = float(getattr(Config, 'REALTIME_SEMANTIC_RISK_THRESHOLD', 0.80))
+    except Exception:
+        pass
+    return enabled, point_threshold, risk_threshold
+
+
+def _augment_realtime_semantics(text_segment, active_items, result, start_time, end_time):
+    """
+    在关键词结果基础上补充语义级判断（就地修改 result）：
+
+      1. 规则语义风险 detect_semantic_risks：表述不当 / 消极负面（如「稳赚不赔」）；
+      2. 必传要点语义覆盖：句子 ↔「标题：要点」参照向量的余弦 ≥ 阈值；
+      3. 风险话术模板：句子 ↔ 违规话术模板的余弦 ≥ 阈值，且不是否定/免责句。
+
+    模型不可用（离线未放 bge 模型等）时直接返回，调用方仍有关键词与规则结果。
+    """
+    enabled, point_threshold, risk_threshold = _realtime_semantic_settings()
+    if not enabled:
+        return
+    stripped = (text_segment or '').strip()
+    if len(stripped) < 2:
+        return
+    try:
+        from sentence_transformers import util
+        model = _get_compliance_model()
+        if model is None:
+            return
+    except Exception as exc:
+        print(f'[合规] 实时语义比对模型不可用，仅用关键词/规则: {exc}')
+        return
+
+    seen_keywords = set(result.get('risk_keywords') or [])
+
+    def add_risk(keyword, category, severity, source, similarity=None, template=None):
+        if keyword in seen_keywords:
+            return
+        seen_keywords.add(keyword)
+        result['has_risk'] = True
+        result['risk_keywords'].append(keyword)
+        item = {
+            'keyword': keyword,
+            'category': category,
+            'start_time': start_time,
+            'end_time': end_time,
+            'text': text_segment[:200],
+            'severity': severity,
+            'source': source,
+        }
+        if similarity is not None:
+            item['similarity'] = round(float(similarity), 3)
+        if template is not None:
+            item['matched_template'] = template
+        result['risk_items'].append(item)
+
+    # 1. 规则语义风险（关键词命中之后再做，避免重复）
+    for risk in detect_semantic_risks(stripped):
+        add_risk(risk.get('keyword') or risk.get('category') or '表述不当',
+                 risk.get('category') or '表述不当',
+                 risk.get('severity') or 'medium', 'pattern')
+
+    # 2. 必传要点语义覆盖
+    try:
+        text_embedding = _encode_cached(model, stripped)
+        if text_embedding is not None:
+            covered_now = {(p.get('point') or '') for p in result.get('covered_points') or []}
+            for item in active_items:
+                if item.item_type not in ('required', 'key_points'):
+                    continue
+                title = (item.title or '').strip()
+                for point in _load_list(item.required_points):
+                    point_text = str(point).strip()
+                    if not point_text or point_text in covered_now:
+                        continue
+                    reference = f'{title}：{point_text}' if title else point_text
+                    ref_embedding = _encode_cached(model, reference)
+                    if ref_embedding is None:
+                        continue
+                    similarity = float(util.cos_sim(text_embedding, ref_embedding).item())
+                    if similarity >= point_threshold:
+                        covered_now.add(point_text)
+                        result['covered_points'].append({
+                            'point': point_text,
+                            'keyword': point_text,
+                            'start_time': start_time,
+                            'end_time': end_time,
+                            'source': 'semantic',
+                            'similarity': round(similarity, 3),
+                        })
+    except Exception as exc:
+        print(f'[合规] 实时语义要点比对失败: {exc}')
+
+    # 3. 风险话术模板（否定/免责/风险提示句不告警）
+    try:
+        if not _REALTIME_RISK_GUARD.search(stripped):
+            for label, template, category, severity in REALTIME_RISK_TEMPLATES:
+                template_embedding = _encode_cached(model, template)
+                if template_embedding is None:
+                    continue
+                similarity = float(util.cos_sim(text_embedding, template_embedding).item())
+                if similarity >= risk_threshold:
+                    add_risk(label, category, severity, 'semantic',
+                             similarity=similarity, template=template)
+    except Exception as exc:
+        print(f'[合规] 实时语义风险比对失败: {exc}')
+
+
 def realtime_compliance_check(text_segment, knowledge_base_items, start_time, end_time):
     """
     实时合规检查：对一段转写文本做风险与必传要点核查。
@@ -758,6 +896,9 @@ def realtime_compliance_check(text_segment, knowledge_base_items, start_time, en
                     'start_time': start_time,
                     'end_time': end_time,
                 })
+
+    # 2.5 语义级补充：规则语义风险、必传要点语义覆盖、风险话术模板
+    _augment_realtime_semantics(text_segment, active_items, result, start_time, end_time)
 
     # 3. 高风险告警
     high_risks = [r for r in result['risk_items'] if r['severity'] == 'high']

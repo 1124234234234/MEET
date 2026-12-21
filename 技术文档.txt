@@ -1384,3 +1384,91 @@
        幂等）、重新分析接口（200 排队 / 清空旧结果 / 传参 / 409 两种情形）；
      - 旧测试 test_realtime_segmentation.py 的 13 项口径未变（刷新间隔仍随时长
        放大：600 秒→60 秒、3600 秒→120 秒）；Python 编译检查通过。
+
+11.11 实时转写“更实时”三项改进（2026-12-21）
+
+  问题（验收视角）：
+    a. 定稿要等停顿 0.6 秒，或缓冲满 6 秒（首句 4 秒）/ 硬上限 15 秒才出字，
+       用户开口后要盯着空白等；
+    b. 浏览器每 500ms 发一块，等这一块识别完返回才发下一块；模型首次加载或
+       单块识别慢时，后面的话全部排队；
+    c. 实时合规只做关键词子串匹配，听不懂“意思”——说“保证不亏本、肯定能赚钱”
+       而不含“保本保收益”等关键词时不会提示，也不会判断必传要点是否被讲到；
+       “跑题”只能会后再判（本期仍留会后，避免实时乱跳）。
+
+  改动：
+    1. modules/funasr_transcriber.py
+       - 上传与识别解耦（HTTP 通道）：新增 queue_audio_chunk(audio_data) 把解码后
+         的音频放入 queue.Queue(maxsize=600) 立即返回 {'accepted': True}；空块
+         {'accepted': False, 'reason': 'empty'}，已关闭 'closed'，队满抛
+         RuntimeError（接口层 500）。_start_worker 起单线程 realtime-asr-worker，
+         _worker_loop 按到达顺序调用 _ingest_audio，保持缓冲、时间戳、说话人刷新
+         串行一致；stop_worker(timeout=120) 放 None 哨兵并等线程退出，停止录音
+         前确保已上传音频全部处理完；close() 停线程、释放缓冲、关闭落盘文件。
+       - 同步 add_audio_chunk 保留（Socket.IO 通道与已有测试口径不变），内部与
+         队列共用 _decode_audio_chunk/_ingest_audio。
+       - “识别中”预览：enable_partial（HTTP start_session 设为 True）、
+         interim_seconds（Config.REALTIME_INTERIM_SECONDS，默认 1.2s）、
+         interim_max_seconds（默认 6s）。_maybe_update_partial 仅对当前缓冲尾部
+         （超过上限时取尾部并修正时间戳偏移）调用 detect_speech_regions（无语音
+         则清空）再复用 _transcribe 得到预览文本，写入 _latest_partial；
+         它不写入 transcription_history、不参与合规与入库，_drop_buffer /
+         _process_buffer 会清空，定稿后由正式分句替换。worker 每处理完一块后
+         调用（有结果时 force）。
+       - snapshot_live() 返回 {'history': 已定稿分句, 'partial': 预览,
+         'compliance': 累计合规提示, 'audio_seconds': 已录时长}；
+         get_partial() 为线程安全副本；_history_payload 统一分句对外结构。
+    2. modules/realtime_api.py
+       - start_session 开启 transcriber.enable_partial；push_chunk 只校验会话、
+         刷新 _last_active/[updated_at]、解码 base64 后调用 queue_audio_chunk，
+         立即返回入队回执（不再等识别）；stop_session 先 stop_worker 清空队列，
+         再 save_audio_file → get_final_result → duration_seconds → close；
+         get_result 在 status=recording 时附带 live=transcriber.snapshot_live()。
+       - 已有：录音边录边落盘（_AudioSpool）、增量 CAM++ 说话人、闲置会话清理、
+         会话数上限、启动恢复与重新分析接口（上一轮 11.10 节）。
+    3. modules/compliance_checker.py
+       - REALTIME_RISK_TEMPLATES 6 条常见违规话术模板（保本零风险 / 夸大收益 /
+         辱骂贬低客户 / 钻监管空子 / 消极抵触 / 隐瞒信息）；_REALTIME_RISK_GUARD
+         正则识别否定、禁止、免责、风险提示语（如“不得承诺保本保收益”“投资有风险”
+         “风险等级”“浮动收益”），命中则不按语义模板告警。
+       - _augment_realtime_semantics：① detect_semantic_risks 规则语义（表述不当/
+         消极负面）→ source='pattern'；② 必传要点参照“标题：要点”编码，与句子
+         向量余弦 ≥ REALTIME_SEMANTIC_POINT_THRESHOLD（默认 0.60）判语义覆盖，
+         covered_points 项带 source='semantic'、similarity；③ 模板余弦 ≥
+         REALTIME_SEMANTIC_RISK_THRESHOLD（默认 0.80）且无 guard 命中 → 风险项带
+         category、source='semantic'、similarity、matched_template。
+       - 向量模型不可用/加载失败时直接返回，保留关键词与规则结果；总开关
+         REALTIME_SEMANTIC_ENABLED（默认 true）；_realtime_semantic_settings 统一读取。
+       - 实时检查改为在关键词之后调用语义补充（原关键词结果与接口字段兼容）。
+    4. templates/index.html
+       - 录音中单独每 0.8 秒轮询 /api/realtime/result/<sid>，用 data.live 刷新
+         realtimeSegments（含最新说话人）、realtimeAlerts、realtimePartial；
+         renderRealtimeTranscript 增加灰色「识别中…」预览行（opacity .65），
+         分句/提示文本与说话人统一 escapeHtml；reset/释放录音时清理预览与定时器。
+       - 音频上传仍每 500ms 汇总发送，但不再依赖响应返回分句（兼容旧响应的
+         回退逻辑保留）。
+    5. config.py 新增 REALTIME_INTERIM_SECONDS=1.2、REALTIME_INTERIM_MAX_SECONDS=6、
+       REALTIME_SEMANTIC_ENABLED=true、REALTIME_SEMANTIC_POINT_THRESHOLD=0.60、
+       REALTIME_SEMANTIC_RISK_THRESHOLD=0.80（可由环境变量覆盖）。
+
+  阈值怎么定的（本地 bge-small-zh-v1.5 实测）：
+    - 必传要点“标题：要点”参照：正例（确实讲到要点）0.597~0.668，反例多 <0.51；
+      真实会议 56 句中 ≥0.60 命中 4 处（约 1~2 处为开场点名主题、属合理），
+      ≥0.62 无命中；取 0.60（误报/漏报平衡）；
+    - 风险模板：正例 0.84~0.92；反例（否定句 0.62~0.64、风险提示句 0.84）——
+      否定/风险提示句靠 guard 正则挡掉，模板阈值取 0.80。
+
+  验证：
+    - 新增 tests/test_realtime_streaming.py 42/42 通过（不加载 ASR/向量大模型）：
+      队列入队 0.001s（对照处理 2.0s）、40 块按序处理、stop_worker 清空、
+      空块/关闭会话回执；预览文本/时间戳、预览不落历史、定稿替换、尾部 1s
+      封顶与偏移修正、音频照常落盘；realtime_api 入队回执/live 快照/停止顺序/
+      空内容不分析；语义要点覆盖、风险模板命中（含 similarity/matched_template）、
+      否定句与风险提示句不误报、开关关闭、模型不可用回退。
+    - 回归：test_compliance.py 4/4、test_realtime_segmentation.py 13/13、
+      test_long_audio_stability.py 34/34、test_realtime.py 17/17；
+      test_realtime_http.py 24/24（改为轮询 live.history 统计推流分词，
+      验证入队回执 + live 快照 + 停止后 full re-ASR 入库）；
+      Python 编译、内联 JS node --check 通过。
+    - tests/run_all_tests.py 计入 test_realtime_streaming.py（现 18 个测试文件）；
+      README/API_DOC/部署说明 同步补充实时三项改进与环境变量。

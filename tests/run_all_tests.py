@@ -18,7 +18,11 @@
      - 内置页面使用的 /api/realtime/* 全流程、48kHz 重采样、空会话、合规摘要
   6. 实时转写 Socket.IO 兼容测试（tests/test_realtime.py）
      - 事件接线、时间戳推进、时长计算、分析与入库
-  7. 历史模块单元测试（音频预处理 / 文本分析 / 合规检查）
+  7. 实时转写三项改进单测（tests/test_realtime_streaming.py，不加载大模型）
+     - 上传与识别解耦（入队即返回、按序处理、停止清空队列）
+     - “识别中”灰色预览（只识别缓冲尾部、不落历史、定稿替换）
+     - 实时语义合规（必传要点语义覆盖、风险话术模板、否定句不误报）
+  8. 历史模块单元测试（音频预处理 / 文本分析 / 合规检查）
 
 内存说明：
     每个测试进程都要自己加载一套模型（FunASR 声纹识别 + 标点 + 句向量，
@@ -207,6 +211,7 @@ def main():
     plans = [('test_minutes_quality.py', 300), ('test_data_retention.py', 300),
     ('test_periodic_report.py', 300), ('test_topic_drift.py', 300),
     ('test_score_stability.py', 300),
+    ('test_realtime_streaming.py', 300),
     ('test_realtime_segmentation.py', 300), ('test_summary_refinement.py', 300),
     ('test_long_audio_stability.py', 600),
     ('test_voice_pipeline.py', 2400), ('test_realtime_accuracy.py', 1800),

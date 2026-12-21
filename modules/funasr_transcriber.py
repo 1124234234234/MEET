@@ -27,7 +27,9 @@
 """
 import base64
 import os
+import queue
 import threading
+import time
 import uuid
 
 import numpy as np
@@ -279,6 +281,8 @@ class FunASRRealtimeTranscriber:
         self.transcription_history = []
         # 实时比对过程中累计的合规告警（风险词命中 / 要点覆盖）
         self.compliance_history = []
+        # 已提示过的必传要点：同一个点只弹一次提示，避免每句话都重复提醒
+        self._announced_points = set()
         # 已提交识别的时间偏移，按「实际音频长度」推进，避免时间戳漂移
         self.committed_seconds = 0.0
         # 本会话尚未产出第一段结果：第一段话用更短的软目标，缩短首句时延
@@ -299,6 +303,27 @@ class FunASRRealtimeTranscriber:
         self._finalizing = False
         self.stopped = False
         self.speaker_segments = []
+        # 异步识别（HTTP 实时转写专用）：音频块先入队、由独立线程按序识别，
+        # 上传接口收到即返回，不再等识别完成；同步 add_audio_chunk 仍供
+        # Socket.IO 通道与单元测试使用。
+        self._audio_queue = None
+        self._worker_thread = None
+        self._worker_lock = threading.Lock()
+        self._closing = False
+        # “识别中”预览：只针对当前未定稿缓冲的尾部做一次识别，结果仅用于前端
+        # 灰色占位显示；不写入 transcription_history、不参与合规与入库。
+        self.enable_partial = False
+        self.interim_seconds = 1.2
+        self.interim_max_seconds = 6.0
+        self._latest_partial = None
+        self._partial_lock = threading.Lock()
+        self._last_partial_at = 0.0
+        try:
+            from config import Config
+            self.interim_seconds = max(0.3, float(Config.REALTIME_INTERIM_SECONDS))
+            self.interim_max_seconds = max(1.0, float(Config.REALTIME_INTERIM_MAX_SECONDS))
+        except Exception:
+            pass
 
     def _current_target_seconds(self):
         """当前识别单元的软目标：第一段话用更短的单元，尽快给用户首句结果。"""
@@ -435,7 +460,7 @@ class FunASRRealtimeTranscriber:
             return True
         return False
 
-    def _history_payload(self):
+    def _history_payload(self, segments=None):
         """当前全部分句（含最新说话人标注），用于让前端整段刷新。"""
         return [{
             'text': segment['text'],
@@ -443,7 +468,7 @@ class FunASRRealtimeTranscriber:
             'end': segment['end_time'],
             'speaker': segment.get('speaker') or 'SPEAKER_00',
             'confidence': segment.get('confidence', 1.0),
-        } for segment in self.transcription_history]
+        } for segment in (self.transcription_history if segments is None else segments)]
 
     # ---------- 音频接收 ----------
 
@@ -454,19 +479,20 @@ class FunASRRealtimeTranscriber:
         reference = float(np.percentile(self.level_history, LEVEL_PERCENTILE))
         return max(SILENCE_RMS_FLOOR, SILENCE_REL_RATIO * reference)
 
-    def add_audio_chunk(self, audio_data):
-        """接收一块音频；达到断句条件时返回识别结果，否则返回 None。"""
-        try:
-            if isinstance(audio_data, bytes):
-                if not audio_data:
-                    return None
-                audio_np = np.frombuffer(audio_data, dtype=np.int16).astype(np.float32) / 32768.0
-            else:
-                audio_np = np.asarray(audio_data, dtype=np.float32)
-
-            if audio_np.size == 0:
+    @staticmethod
+    def _decode_audio_chunk(audio_data):
+        """把 bytes（16bit PCM）或数组统一成 float32 采样点；无内容返回 None。"""
+        if isinstance(audio_data, bytes):
+            if not audio_data:
                 return None
+            audio_np = np.frombuffer(audio_data, dtype=np.int16).astype(np.float32) / 32768.0
+        else:
+            audio_np = np.asarray(audio_data, dtype=np.float32)
+        return audio_np if audio_np.size else None
 
+    def _ingest_audio(self, audio_np):
+        """收下一块已解码的音频；达到断句条件时同步识别并返回结果。"""
+        try:
             self.buffer.append(audio_np)
             # 只把当前未识别的音频留在 buffer；整场录音边录边落盘（见 _AudioSpool）
             self.spool.append(audio_np)
@@ -513,11 +539,162 @@ class FunASRRealtimeTranscriber:
             print(f'[实时转写] 音频块处理错误: {exc}')
             return None
 
+    def add_audio_chunk(self, audio_data):
+        """同步接收一块音频；达到断句条件时返回识别结果，否则返回 None。"""
+        audio_np = self._decode_audio_chunk(audio_data)
+        if audio_np is None:
+            return None
+        return self._ingest_audio(audio_np)
+
+    # ---------- 异步识别队列（HTTP 实时转写） ----------
+
+    def queue_audio_chunk(self, audio_data):
+        """
+        把一块音频放入后台识别队列后立刻返回（HTTP 上传接口用）。
+
+        上传和识别解耦后，识别慢或模型首次加载都不会挡住后续音频块上传；
+        队内音频由唯一的后台线程按到达顺序处理，保证缓冲、时间戳与
+        说话人刷新仍然串行一致。
+        """
+        audio_np = self._decode_audio_chunk(audio_data)
+        if audio_np is None:
+            return {'accepted': False, 'reason': 'empty'}
+        if self._closing:
+            return {'accepted': False, 'reason': 'closed'}
+        self._start_worker()
+        try:
+            self._audio_queue.put_nowait((audio_np, time.time()))
+        except queue.Full:
+            raise RuntimeError('实时识别队列已满，请检查识别速度或重启会话')
+        return {'accepted': True}
+
+    def _start_worker(self):
+        with self._worker_lock:
+            if self._worker_thread is not None and self._worker_thread.is_alive():
+                return
+            if self._audio_queue is None:
+                self._audio_queue = queue.Queue(maxsize=600)
+            self._worker_thread = threading.Thread(
+                target=self._worker_loop, daemon=True, name='realtime-asr-worker')
+            self._worker_thread.start()
+
+    def _worker_loop(self):
+        try:
+            while True:
+                item = self._audio_queue.get()
+                try:
+                    if item is None:
+                        return
+                    if self._closing:
+                        continue
+                    audio_np = item[0]
+                    processed = None
+                    try:
+                        processed = self._ingest_audio(audio_np)
+                    except Exception as exc:
+                        print(f'[实时转写] 后台识别失败: {exc}')
+                    if self.enable_partial:
+                        try:
+                            self._maybe_update_partial(force=bool(processed))
+                        except Exception as exc:
+                            print(f'[实时转写] 识别中预览失败: {exc}')
+                finally:
+                    self._audio_queue.task_done()
+        finally:
+            with self._worker_lock:
+                if self._worker_thread is threading.current_thread():
+                    self._worker_thread = None
+
+    def stop_worker(self, timeout=120.0):
+        """
+        通知后台识别线程把队列里已收到的音频全部处理完再退出（停止录音时调用）。
+
+        返回 True 表示线程已退出（队列已清空），False 表示等待超时。
+        """
+        self.enable_partial = False
+        q = self._audio_queue
+        if q is None:
+            return True
+        worker = self._worker_thread
+        if worker is None or not worker.is_alive():
+            return True
+        try:
+            q.put(None, timeout=5)
+        except Exception:
+            pass
+        worker.join(timeout=timeout)
+        self._set_partial(None)
+        if worker.is_alive():
+            print(f'[实时转写] 等待识别队列清空超时（{timeout:.0f}s），可能还有未处理的音频')
+            return False
+        return True
+
+    def _set_partial(self, partial):
+        with self._partial_lock:
+            self._latest_partial = partial
+
+    def get_partial(self):
+        """当前未定稿的“识别中”预览（没有则 None）。"""
+        with self._partial_lock:
+            partial = self._latest_partial
+            return dict(partial) if partial else None
+
+    def snapshot_live(self):
+        """录音中的实时快照：已定稿分句、未定稿预览、合规提示与已录时长。"""
+        return {
+            'history': self._history_payload(list(self.transcription_history)),
+            'partial': self.get_partial(),
+            'compliance': list(self.compliance_history),
+            'audio_seconds': round(self.spool.samples / self.sr, 2),
+        }
+
+    def _maybe_update_partial(self, force=False):
+        """
+        对当前缓冲的尾部做一次“识别中”预览（仅展示用）。
+
+        限频（默认最多每 1.2 秒一次）、只取尾部最多 6 秒，因此开销固定；
+        预览文本不会进入分句历史，等断句条件满足后由正式识别结果替换。
+        """
+        if not self.enable_partial:
+            return
+        now = time.monotonic()
+        if not force and now - self._last_partial_at < self.interim_seconds:
+            return
+        if not self.buffer:
+            self._set_partial(None)
+            return
+        audio = np.concatenate(self.buffer)
+        total_seconds = len(audio) / self.sr
+        if total_seconds < 0.4:
+            return
+        base_offset = self.committed_seconds
+        if total_seconds > self.interim_max_seconds:
+            skip = total_seconds - self.interim_max_seconds
+            audio = audio[int(round(skip * self.sr)):]
+            base_offset += skip
+        self._last_partial_at = now
+        from modules import asr_engine
+        regions = asr_engine.detect_speech_regions(audio, sr=self.sr, fallback_full=False)
+        if not regions:
+            self._set_partial(None)
+            return
+        segments = self._transcribe(audio, regions, base_offset)
+        text = ''.join(s.get('text', '') for s in segments).strip()
+        if not text:
+            self._set_partial(None)
+            return
+        self._set_partial({
+            'text': text,
+            'start': round(segments[0]['start_time'], 2),
+            'end': round(segments[-1]['end_time'], 2),
+        })
+
     # ---------- 识别 ----------
 
     def _drop_buffer(self, seconds):
         """丢弃缓冲内容（无语音或过短），时长照常推进，避免时间戳错位。"""
         self.buffer = []
+        self._set_partial(None)
         self.committed_seconds += seconds
         self.is_speaking = False
         self.silence_samples = 0
@@ -577,6 +754,7 @@ class FunASRRealtimeTranscriber:
 
         # 剩余音频留到下一轮；下一轮的分句时间戳从新的偏移继续
         self.buffer = [tail] if tail is not None and len(tail) else []
+        self._set_partial(None)
         self.committed_seconds = offset + head_seconds
         self.is_speaking = False
         self.silence_samples = 0
@@ -635,6 +813,14 @@ class FunASRRealtimeTranscriber:
                     segment['start_time'],
                     segment['end_time'],
                 )
+                # 必传要点只提示第一次被覆盖，之后同一要点不再重复告警
+                fresh_points = []
+                for point in result.get('covered_points') or []:
+                    key = point.get('point') or ''
+                    if key and key not in self._announced_points:
+                        fresh_points.append(point)
+                        self._announced_points.add(key)
+                result['covered_points'] = fresh_points
                 if result.get('has_risk') or result.get('covered_points'):
                     alerts.append(result)
                     self.compliance_history.append(result)
@@ -704,10 +890,21 @@ class FunASRRealtimeTranscriber:
     def close(self):
         """停止会话后台线程并释放缓冲（不删除录音文件）。"""
         self._finalizing = True
+        self._closing = True
+        self.enable_partial = False
+        q = self._audio_queue
+        worker = self._worker_thread
+        if q is not None and worker is not None and worker.is_alive():
+            try:
+                q.put(None, timeout=1)
+            except Exception:
+                pass
+            worker.join(timeout=3)
         worker = getattr(self, '_speaker_thread', None)
         if worker is not None and worker.is_alive():
             worker.join(timeout=2)
         self.buffer = []
+        self._set_partial(None)
         try:
             self.spool.close()
         except Exception:
