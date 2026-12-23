@@ -1514,8 +1514,8 @@
       值 ≤30 字、≤50 项），decisions/action_items 经 _clean_manual_decisions /
       _clean_manual_actions 清洗并打 human_edited。
     - 前端：详情弹窗新增「纪要要点」编辑区（决定/要求增删改、负责人/截止时间输入、
-      「AI 重新抽取要点」按钮、抽取中提示 2~4 分钟并轮询详情）、说话人改名输入
-      （每行一个 SPEAKER_xx）、「保存并确认纪要」按钮与确认状态显示；
+      「AI 重新抽取」按钮、抽取中提示 2~4 分钟并轮询详情）、说话人改名输入
+      （每行一个 SPEAKER_xx）、「保存并确认」按钮与确认状态显示；
       所有用户输入经 escapeHtml 输出。
 
   实测与验证：
