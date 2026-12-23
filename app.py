@@ -620,6 +620,7 @@ def _enqueue_meeting_analysis(meeting_id, audio_path, enable_diarization=True, e
         analysis_progress[meeting_id] = {
             'progress': 0,
             'message': message,
+            'status': 'queued',
             'queued': True,
             'queue_position': position,
             'queue_ahead': ahead,
@@ -627,6 +628,7 @@ def _enqueue_meeting_analysis(meeting_id, audio_path, enable_diarization=True, e
         try:
             socketio.emit('analysis_progress', {
                 'meeting_id': meeting_id, 'progress': 0, 'message': message,
+                'status': 'queued',
                 'queued': True, 'queue_position': position, 'queue_ahead': ahead,
             })
         except Exception:
@@ -662,6 +664,7 @@ def get_analysis_progress(meeting_id):
         ahead = queue_state['ahead']
         progress.update(
             progress=0,
+            status='queued',
             queued=True,
             queue_position=queue_state['position'],
             queue_ahead=ahead,
