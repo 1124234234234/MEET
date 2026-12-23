@@ -332,7 +332,7 @@ def _seed():
 
 
 def test_run_extraction(meeting_id):
-    print('\n[6] run_extraction：合并落库 + 刷新文档 + 人工确认保护')
+    print('\n[6] run_extraction：以校验后的模型结果为准 + 刷新文档 + 人工确认保护')
     fake = {'decisions': [
                 {'text': '满意度看板这个需求分两期上线', 'speaker': 'SPEAKER_00', 'time': 12.0,
                  'evidence': SENTENCES[0]['text'], 'source': 'qwen'},
@@ -356,18 +356,20 @@ def test_run_extraction(meeting_id):
         decisions = json.loads(meeting.decisions or '[]')
         actions = json.loads(meeting.action_items or '[]')
         docs_dir = meeting.documents_dir
-    record('run_extraction 成功返回新增统计',
-           bool(stats) and stats.get('changed') is True and stats['decisions']['added'] == 0
-           and stats['actions']['added'] == 1 and stats['dropped'] == 1, str(stats))
-    record('规则决定保留并被补上原文依据',
-           isinstance(decisions[0], dict) and decisions[0].get('evidence') == SENTENCES[0]['text']
-           and decisions[0].get('time') == 12.0, str(decisions[0])[:80])
+    record('run_extraction 成功返回统计（结果以模型校验后为准）',
+           bool(stats) and stats.get('changed') is True and stats['decisions']['added'] == 1
+           and stats['actions']['added'] == 2 and stats['dropped'] == 1, str(stats))
+    record('规则版决定被模型校验后的决定替换，带原文依据',
+           len(decisions) == 1 and isinstance(decisions[0], dict)
+           and decisions[0].get('evidence') == SENTENCES[0]['text']
+           and decisions[0].get('source') == 'qwen', str(decisions[0])[:80])
     record('新要求带负责人/截止时间/依据',
            any(a.get('owner') == 'SPEAKER_01' and a.get('deadline') == '周五'
                and a.get('evidence') == SENTENCES[1]['text'] for a in actions if isinstance(a, dict)))
-    record('规则要求与 AI 要求按相似度合并，负责人/截止时间补齐',
-           any(a.get('task') == '月底前必须把验收报告提交上去' and a.get('deadline') == '月底前'
-               and a.get('source') == 'qwen' for a in actions if isinstance(a, dict)),
+    record('要求以模型校验结果为准：旧的规则条目被替换，不再混入',
+           len(actions) == 2 and all(a.get('source') == 'qwen' for a in actions if isinstance(a, dict))
+           and any(a.get('task') == '月底前必须把验收报告提交上去' and a.get('deadline') == '月底前'
+                   for a in actions if isinstance(a, dict)),
            str([a.get('task') for a in actions])[:80])
 
     minutes_path = os.path.join(docs_dir or '', minutes_writer.MINUTES_NAME)
@@ -376,6 +378,34 @@ def test_run_extraction(meeting_id):
            '依据：' in minutes_text and 'SPEAKER_01' not in minutes_text
            and '发言人2' in minutes_text and '周五' in minutes_text,
            f'{minutes_path} exists={os.path.exists(minutes_path)}')
+
+    # 模型输出全部无法解析：保留现有要点，不清空
+    orig = minutes_extractor.extract_structured_items
+    try:
+        minutes_extractor.extract_structured_items = lambda segments, use_model=True: {
+            'decisions': [], 'actions': [], 'dropped': 2, 'chunks': 2, 'invalid_chunks': 2}
+        failed = minutes_extractor.run_extraction(meeting_id, use_model=True)
+    finally:
+        minutes_extractor.extract_structured_items = orig
+    with app.app_context():
+        kept = json.loads(db.session.get(Meeting, meeting_id).action_items or '[]')
+    record('模型全部解析失败时保留原要点，不清空', failed is None and len(kept) == 2, str(failed))
+
+    # 模型有效返回空结果：旧的机器条目被清掉（“宁可漏也不误记”）
+    orig = minutes_extractor.extract_structured_items
+    try:
+        minutes_extractor.extract_structured_items = lambda segments, use_model=True: {
+            'decisions': [], 'actions': [], 'dropped': 0, 'chunks': 1}
+        emptied = minutes_extractor.run_extraction(meeting_id, use_model=True)
+    finally:
+        minutes_extractor.extract_structured_items = orig
+    with app.app_context():
+        meeting = db.session.get(Meeting, meeting_id)
+        empty_dec = json.loads(meeting.decisions or '[]')
+        empty_act = json.loads(meeting.action_items or '[]')
+    record('模型确认没有决定/要求时清掉旧的机器条目',
+           bool(emptied) and emptied.get('changed') is True and empty_dec == [] and empty_act == [],
+           str(emptied))
 
     # 人工确认后，后台抽取应跳过（不覆盖）
     with app.app_context():
@@ -396,6 +426,95 @@ def test_run_extraction(meeting_id):
         minutes_extractor.extract_structured_items = orig
     record('人工确认后 run_extraction 跳过且不改动',
            skipped == {'skipped': 'confirmed'} and called['n'] == 0, str(skipped))
+
+
+def test_candidates_and_strict_fields():
+    print('\n[8] 长会议候选句、负责人/截止时间收紧、候选全覆盖')
+    lines = [f'[{i}] [00:{i:02d}] SPEAKER_00: 这是一句普通陈述内容{i}' for i in range(0, 30)]
+    lines[10] = '[10] [00:10] SPEAKER_00: 会上决定了满意度看板分两期上线'
+    lines[11] = '[11] [00:11] SPEAKER_01: 好的我来跟进这件事'
+    lines[12] = '[12] [00:12] SPEAKER_01: 下周三之前完成初版'
+    lines[20] = '[20] [00:20] SPEAKER_02: 随便聊聊天气'
+    cand = minutes_extractor.select_candidate_lines(lines)
+    joined_cand = '\n'.join(cand)
+    record('候选句保留线索句与前后各一句上下文，无关句不入选',
+           all(tag in joined_cand for tag in ('[9] ', '[10] ', '[11] ', '[12] ', '[13] ')) and '[20]' not in joined_cand,
+           f'{len(cand)} lines')
+    record('候选按原顺序排列', [l.split(']')[0] + ']' for l in cand] ==
+           sorted([l.split(']')[0] + ']' for l in cand], key=lambda s: int(s.strip('[]'))))
+    chunks = minutes_extractor.select_chunks(lines, max_chars=200, max_chunks=1)
+    record('候选分块超出预算时仍只取 max_chunks 块', len(chunks) == 1, f'{len(chunks)} chunks')
+
+    many = [f'[{i}] [03:{i % 60:02d}] SPEAKER_00: 第{i}项，我负责在{i % 29}号前完成销售数据核对与报告提交工作安排'
+            for i in range(0, 240)]
+    chunks = minutes_extractor.select_chunks(many, max_chars=1800, max_chunks=12)
+    flat = '\n'.join('\n'.join(c) for c in chunks)
+    record('长会议候选句在预算内全覆盖、不丢弃候选',
+           all(f'[{i}] ' in flat for i in range(0, 240, 3)) and len(chunks) <= 12,
+           f'{len(chunks)} chunks / 240 lines')
+    record('候选分块保留原行号', '[239] ' in flat and '[0] ' in flat)
+
+    # extract_structured_items 按 Config 预算调用模型（>4 块时不再是固定挑 4 块）
+    from modules import text_analyzer
+    from config import Config
+    sents = [{'speaker': 'SPEAKER_00', 'start_time': i * 3.0, 'end_time': i * 3.0 + 2.0,
+              'text': f'第{i}项，我负责在{i % 29}号前完成销售数据核对与报告提交工作安排'} for i in range(0, 160)]
+    calls = {'n': 0}
+    orig = (text_analyzer._segment_sentences, text_analyzer.get_qwen_model,
+            text_analyzer.text_models_enabled, minutes_extractor._generate_json)
+    try:
+        text_analyzer._segment_sentences = lambda segs: sents
+        text_analyzer.get_qwen_model = lambda: (object(), object())
+        text_analyzer.text_models_enabled = lambda: True
+
+        def _fake_gen(model, tokenizer, prompt):
+            calls['n'] += 1
+            return '{"decisions":[],"actions":[]}'
+
+        minutes_extractor._generate_json = _fake_gen
+        out = minutes_extractor.extract_structured_items([{'text': 'x'}], use_model=True)
+    finally:
+        (text_analyzer._segment_sentences, text_analyzer.get_qwen_model,
+         text_analyzer.text_models_enabled, minutes_extractor._generate_json) = orig
+    expected = len(minutes_extractor.select_chunks(
+        minutes_extractor.build_numbered_lines(sents),
+        max_chars=Config.EXTRACT_CHUNK_CHARS, max_chunks=Config.EXTRACT_MAX_CHUNKS))
+    record('所有候选分块都送模型（不是只挑线索最密的前 4 块）',
+           bool(out) and out.get('chunks') == expected and calls['n'] == expected and expected > 4,
+           f'chunks={out and out.get("chunks")} calls={calls["n"]} expected={expected}')
+
+    # 负责人：只认说话人编号或处于指派语境的人名，不认机构泛称/普通词
+    policy_sentence = ('然后这个政策也明确了，是在六三六三三号文出台之后开工的抽蓄电站，'
+                       '是由省级价格主管部门按照一审一价的原则去制定统一的一个容量电价。')
+    schedule_sentence = '这葛洲坝扩机的总工期是六十个月，其中施工准备是九个月，主体工程四十二个月。'
+    fake_sents = [{'speaker': 'SPEAKER_00', 'text': policy_sentence},
+                  {'speaker': 'SPEAKER_00', 'text': schedule_sentence}]
+    owner, src = minutes_extractor._resolve_owner('省级价格主管部门', policy_sentence, 'SPEAKER_00', fake_sents)
+    record('机构泛称（省级价格主管部门）不当负责人', owner == '' and src == '', f'{owner}/{src}')
+    owner, src = minutes_extractor._resolve_owner('其中施工', schedule_sentence, 'SPEAKER_00', fake_sents)
+    record('普通词（其中施工）不当负责人', owner == '' and src == '', f'{owner}/{src}')
+    owner, src = minutes_extractor._resolve_owner(
+        '赵铁柱', '下周三的评审由王经理负责对接演示版本', 'SPEAKER_01', fake_sents)
+    record('原文“由王经理负责”里的人名被采用', owner == '王经理' and src == 'explicit', f'{owner}/{src}')
+    owner, src = minutes_extractor._resolve_owner('', '王经理负责把方案改好', 'SPEAKER_01', fake_sents)
+    record('模型没给负责人时能从“王经理负责”里识别', owner == '王经理' and src == 'explicit', f'{owner}/{src}')
+    owner, src = minutes_extractor._resolve_owner('', policy_sentence, 'SPEAKER_00', fake_sents)
+    record('机构作主语的句子不会硬安负责人', owner == '' and src == '', f'{owner}/{src}')
+
+    # 截止时间：只认原文明确说出的时间；纯工期/时长不算
+    record('规则兜底只留“月底前”，丢掉“7天”工期',
+           minutes_extractor._resolve_deadline('本周四', '我们就按7天来排，月底前必须把验收报告提交上去。') == '月底前')
+    record('纯工期（60个月、9个月）不当截止时间',
+           minutes_extractor._resolve_deadline('60个月、9个月', schedule_sentence) == '',
+           repr(minutes_extractor._resolve_deadline('60个月、9个月', schedule_sentence)))
+    record('原文没有的时间编不出来',
+           minutes_extractor._resolve_deadline('下周五', '周五交报告就行') == '周五',
+           repr(minutes_extractor._resolve_deadline('下周五', '周五交报告就行')))
+    record('“3月15日”这类日期保留',
+           minutes_extractor._resolve_deadline('3月15日', '请在3月15日之前提交材料') == '3月15日')
+    record('真实例句里编造的“60个月、9个月”被清空',
+           minutes_extractor._resolve_deadline('', schedule_sentence) == '',
+           repr(minutes_extractor._resolve_deadline('', schedule_sentence)))
 
 
 def test_http_api(meeting_id):
@@ -510,7 +629,8 @@ def main():
     print('纪要要点受约束抽取 / 人工编辑接口 测试')
     print('=' * 72)
     for func in (test_numbering_chunks_json, test_decision_grounding, test_action_grounding,
-                 test_merge_and_coerce, test_extract_with_fake_model):
+                 test_merge_and_coerce, test_extract_with_fake_model,
+                 test_candidates_and_strict_fields):
         try:
             func()
         except Exception as exc:

@@ -1088,7 +1088,7 @@
 
         async function pollAnalysisProgress(meetingId) {
             return new Promise((resolve, reject) => {
-                let maxAttempts = 300; // 最多轮询10分钟
+                let maxAttempts = 600; // 最多轮询20分钟（排队等待不计入，见下）
                 let attempts = 0;
                 const interval = setInterval(async () => {
                     attempts++;
@@ -1114,6 +1114,8 @@
                         document.getElementById('analysis-progress-bar').style.width = Math.max(0, progress.progress) + '%';
                         document.getElementById('analysis-progress-text').textContent = progress.message;
                         document.getElementById('analysis-progress-percent').textContent = Math.max(0, progress.progress) + '%';
+                        // 排队中（他人分析占用名额）时暂停超时计数：轮到后会从 0 重新计
+                        if (progress.queued) { attempts = 1; }
                         
                         if (progress.progress === 100) {
                             clearInterval(interval);
@@ -1832,10 +1834,14 @@
                     if (!resp.ok) return;
                     const data = (await resp.json()).data || {};
                     let message = data.message || '分析中...';
+                    if (data.queued) {
+                        // 排队等待时暂停「分析超时」计时：轮到后从 0 重新计
+                        startedAt = Date.now();
+                    }
                     if (data.status !== 'done' && data.status !== 'failed' && elapsed >= 3) {
                         message += `（已等待 ${elapsed} 秒）`;
                     }
-                    if (data.status !== 'done' && data.status !== 'failed'
+                    if (data.status !== 'done' && data.status !== 'failed' && !data.queued
                         && elapsed >= REALTIME_LONG_WAIT_SECONDS) {
                         message += ' —— 摘要大模型在 CPU 上约需 1~2 分钟，仍在后台处理，请稍候；完成后结果会自动显示。';
                     }

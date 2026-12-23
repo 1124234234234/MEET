@@ -42,6 +42,32 @@ _CUE_PATTERN = re.compile(
     r'决定|定了|定下来|就这样|同意|通过|拍板|要求|必须|负责|牵头|截止|之前|以前|'
     r'下周|明天|月底|安排|准备|提交|完成|跟进|落实|我来|我们负责'
 )
+# 候选句线索（比 _CUE_PATTERN 更宽）：整场转写先用规则挑出所有可能含决定/要求的
+# 句子（带前后一句上下文），再交给模型只在这些候选里逐块确认。宁可多挑，不要漏。
+_CANDIDATE_CUE = re.compile(
+    r'决定|定了|定下来|就这样|同意|通过|拍板|要求|必须|负责|牵头|截止|之前|以前|'
+    r'下周|明天|月底|安排|准备|提交|完成|跟进|落实|我来|我们负责|交给|交由|请|'
+    r'本月底|这个月|下个月|今天|今晚|后天|本周|这周|周[一二三四五六日天]|需要|尽快|'
+    r'之前完成|前完成|会后|到时候|届时|记得|别忘了|务必'
+)
+_CANDIDATE_CHARS = 1800
+_PERSON_TITLE = r'(?:总监|经理|主任|部长|老板|组长|主管|书记|主席|院长|校长|科长|处长|局长|老师)'
+# 不是人名的常见词（“其中施工准备9个月”里的“施工”不能当负责人）
+_OWNER_STOPWORDS = re.compile(
+    r'施工|开工|竣工|停工|复工|完工|动工|分工|用工|员工|返工|加工|总结|汇总|总共|总额|总量|总价|'
+    r'其中|这个|那个|我们|你们|大家|自己|目前|现在|可以|需要|应该|电工|瓦工|木工|焊工|技工|普工|人工|零工'
+)
+_OWNER_BEFORE = re.compile(r'(?:由|请|让|叫|安排|交给|交由|找|通知|要求)$')
+_OWNER_AFTER = re.compile(r'(?:负责|牵头|跟进|落实|对接|准备|提交|处理|完成|安排|组织|确认|来|你来|你|您|这边|要|需要|务必|尽快)')
+_DEADLINE_HINT = re.compile(
+    r'今天|明天|后天|今晚|明早|上午|下午|晚上|中午|周[一二三四五六日天]|星期[一二三四五六日天]|礼拜[一二三四五六日天]|'
+    r'下周|本周|这周|月初|月中|月底|月末|年底|年初|年中|季度|年度|月|年|号|日|前|之前|以前|截至|截止|尽快|尽早|'
+    r'马上|立刻|稍后|随后|回头|晚点|改天|届时|到时候'
+)
+# 纯工期（“60个月”“9个月”“两周”）不是截止时间
+_DEADLINE_ONLY_DURATION = re.compile(
+    r'^[0-9零〇一二两三四五六七八九十百千]+个?(?:工作日|周|天|月|年|小时|分钟|秒)$'
+)
 _LEADING_PREFIX = re.compile(
     r'^(?:会议决定|会议认为|会议要求|经会议研究|决定|要求|确定|明确)[，,：:\s]*'
 )
@@ -157,15 +183,34 @@ def _split_lines(lines, max_chars=MAX_LINES_CHARS):
     return chunks
 
 
+def select_candidate_lines(lines, neighbors=1):
+    """从整场转写的编号行里，按线索词挑出可能含决定/要求的句子，
+    并带上前后各 neighbors 句上下文（负责人、时间常在相邻句）。保留原行号与顺序。"""
+    picked = set()
+    for pos, line in enumerate(lines or []):
+        if _CANDIDATE_CUE.search(line):
+            for k in range(pos - neighbors, pos + neighbors + 1):
+                if 0 <= k < len(lines):
+                    picked.add(k)
+    return [lines[i] for i in sorted(picked)]
+
+
 def select_chunks(lines, max_chars=MAX_LINES_CHARS, max_chunks=MAX_CHUNKS):
-    """转写太长时挑线索密度最高的若干块（保持原有先后顺序；行号不变）。"""
-    chunks = _split_lines(lines, max_chars)
+    """把编号行切成若干块给模型抽取。
+
+    先用规则挑「候选句」（线索句 + 前后各一句），候选很少时直接整块送；
+    没有任何线索句时退回对全部行分块。候选分块超过 max_chunks 时，按块内
+    线索词数量取最密的 max_chunks 块，保持原有先后顺序、行号不变。
+    """
+    candidate_lines = select_candidate_lines(lines)
+    source_lines = candidate_lines if candidate_lines else list(lines or [])
+    chunks = _split_lines(source_lines, max_chars)
     if len(chunks) <= max_chunks:
         return chunks
     scored = []
     for order, chunk in enumerate(chunks):
         text = '\n'.join(chunk)
-        score = len(_CUE_PATTERN.findall(text))
+        score = len(_CUE_PATTERN.findall(text)) + 2 * len(_CANDIDATE_CUE.findall(text))
         scored.append((score, order, chunk))
     scored.sort(key=lambda item: (-item[0], item[1]))
     picked = scored[:max_chunks]
@@ -178,21 +223,21 @@ def select_chunks(lines, max_chars=MAX_LINES_CHARS, max_chunks=MAX_CHUNKS):
 
 _SYSTEM_PROMPT = '你是会议纪要抽取助手。只输出一个 JSON 对象，不要任何解释或 Markdown。'
 
-_INSTRUCTION = """下面是一场会议的转写，每行格式为「[行号] [分:秒] 说话人: 内容」。
+_INSTRUCTION = """下面是从一场会议的完整转写里，按线索词（决定、要求、负责、时间等）挑出的候选句，保留了原始行号、时间和说话人；没有列出的行没有这类线索，不需要处理。
 请只抽取【明确形成的决定】和【明确分派的行动要求】，输出 JSON：
 {{"decisions":[{{"text":"决定内容","source":行号}}],"actions":[{{"task":"要做的事","owner":"负责人","deadline":"截止时间","source":行号}}]}}
 规则：
-1. 决定：有人明确拍板、达成一致或明确结论。建议、提问、可能性、寒暄一律不算。
-2. 行动要求：明确要求某人（或部门）做什么、或有人承诺去做。疑问句、征求意见不算。task 尽量直接引用原句，不添加原文没有的信息。
+1. 决定：有人明确拍板、达成一致或明确结论。建议、提问、可能性、寒暄、普通事实陈述一律不算。
+2. 行动要求：明确要求某人做什么、或有人承诺去做。疑问句、征求意见不算。task 尽量直接引用原句，不添加原文没有的信息。
 3. source 必须是该决定/要求所依据的那一行的行号（方括号里的整数），decisions 和 actions 的每一项都要有；漏写或写错 source 的条目会被程序直接丢弃。
-4. owner：填该行发言人编号（如 SPEAKER_01），或该行原文里明确出现的人名/部门；没有就填 ""。
-5. deadline：只填该行原文里明确说出的时间（如 周五、下周三、月底、3月15日）；原文没说就填 ""。
+4. owner：只填该行的说话人编号（如 SPEAKER_01），或该行原文里明确点名、带称谓的人名（如 王经理、李总）；泛指部门、机构、普通词语不算负责人；没有就填 ""。
+5. deadline：只填该行原文里明确说出的截止时间（如 周五、下周三、月底、3月15日）；"总工期60个月"这类工期描述不是截止时间；原文没说就填 ""。
 6. 每条内容与原文一致，不要改写数字、人名、时间；同一件事只输出一次。
 7. 最多 {max_decisions} 条决定、{max_actions} 条要求；没有就给空数组 []。
-8. 请逐行扫描全部内容，把每一处明确的决定、每一项明确的要求都抽出来（可以有多条，不要只抽一条）。
+8. 请逐个候选项仔细判断，把每一处明确的决定、每一项明确的要求都抽出来（可以有多条，不要只抽一条）；候选句里没有决定/要求就给空数组，不要硬凑。
 9. 只输出 JSON 对象。
 
-转写：
+候选句：
 {transcript}
 """
 
@@ -255,46 +300,108 @@ def _generate_json(model, tokenizer, prompt):
 # ------------------------------------------------------------------ 校验与落位
 
 
-def _resolve_owner(raw_owner, evidence, sentence_speaker, sentences):
-    """负责人：模型的答案必须在原文里有依据，否则走规则兜底或留空。"""
-    from modules.text_analyzer import _find_explicit_owner
+def _looks_like_person_owner(name):
+    """只认人名/称谓，不认普通词、部门/机构泛称（如 省级价格主管部门）。"""
+    name = (name or '').strip()
+    if not (2 <= len(name) <= 8) or re.fullmatch(r'SPEAKER_\d+', name):
+        return False
+    if not re.fullmatch(r'[\u4e00-\u9fffA-Za-z]{2,8}', name):
+        return False
+    if _OWNER_STOPWORDS.search(name):
+        return False
+    if re.search(r'(部|局|厅|委|办|中心|团队|小组|科|处|室|所|公司|集团|单位|部门|系统|项目|方案|工程|工作|会议|内容|问题|情况|建设|运营|管理|电价|政策)$', name):
+        return False
+    return bool(re.search(r'(?:' + _PERSON_TITLE + r'|总|工)$', name) or len(name) <= 4)
 
-    candidates = []
+
+def _owner_in_assignment_context(name, evidence):
+    """人名必须出现在原文中“由/请/交给…人名…”或“人名+负责/跟进/安排…”的指派语境里。"""
+    n = _normalize(name)
+    if not n or not _looks_like_person_owner(name):
+        return False
+    text = _normalize(evidence)
+    start = text.find(n)
+    while start >= 0:
+        before = text[max(0, start - 6):start]
+        after = text[start + len(n):start + len(n) + 8]
+        if _OWNER_BEFORE.search(before) or _OWNER_AFTER.match(after):
+            return True
+        start = text.find(n, start + 1)
+    return False
+
+
+def _resolve_owner(raw_owner, evidence, sentence_speaker, sentences):
+    """负责人：只认说话人编号、原文里处于指派语境的人名，否则留空。
+
+    不认部门/机构泛称（“省级价格主管部门”只是政策里的主语），也不认普通词语
+    （“其中施工准备9个月”里的“施工”不是人名）。
+    """
     raw = str(raw_owner if raw_owner is not None else '').strip()
     match = re.fullmatch(r'(?:发言人|说话人)\s*(\d+)', raw)
     if match:
         raw = f'SPEAKER_{int(match.group(1)) - 1:02d}'
-    if raw and len(raw) <= 80:
-        candidates.append(raw)
     if raw in ('我', '我们', '咱们', '我方', '这边', '我这边', '我们这边', '咱们这边'):
         # 模型常把“我这边”当成负责人；它不是具名，按该句发言人归属更稳妥
         return sentence_speaker, 'speaker'
-
-    known_speakers = {str(s.get('speaker') or '') for s in sentences if isinstance(s, dict)}
-    for candidate in candidates:
-        if re.fullmatch(r'SPEAKER_\d+', candidate):
-            if candidate in known_speakers or candidate == sentence_speaker:
-                source = 'speaker' if candidate == sentence_speaker else 'explicit'
-                return candidate, source
-        elif _normalize(candidate) and _normalize(candidate) in _normalize(evidence):
-            return candidate, 'explicit'
-
-    explicit = _find_explicit_owner(evidence)
-    if explicit:
-        return explicit, 'explicit'
+    if re.fullmatch(r'SPEAKER_\d+', raw):
+        known_speakers = {str(s.get('speaker') or '') for s in sentences if isinstance(s, dict)}
+        if raw in known_speakers or raw == sentence_speaker:
+            return raw, ('speaker' if raw == sentence_speaker else 'explicit')
+        return '', ''
+    if raw and len(raw) <= 80 and _owner_in_assignment_context(raw, evidence):
+        return raw, 'explicit'
+    # 模型没给或给的不是人名：再从原句里找“由/请/交给 + 称谓人名”
+    for m in re.finditer(
+            r'(?:由|请|让|叫|交给|交由|安排)\s*([\u4e00-\u9fff]{1,3}(?:' + _PERSON_TITLE + r'|总|工))', evidence):
+        cand = m.group(1)
+        if _looks_like_person_owner(cand):
+            return cand, 'explicit'
+    # 句首/标点后的“王经理负责…”“李总牵头…”（名字前必须有边界，避免把“然后王经理”当人名）
+    for m in re.finditer(
+            r'(?:^|[，。；：、\s,;:])([\u4e00-\u9fff]{1,2}(?:' + _PERSON_TITLE + r'|总|工))\s*'
+            r'(?:负责|牵头|跟进|落实|对接|准备|提交|处理|完成|安排|组织|确认|来)', evidence):
+        cand = m.group(1)
+        if _looks_like_person_owner(cand):
+            return cand, 'explicit'
     if re.search(r'我(来|负责|去|会|这边)?|我们(来|负责|这边)?|咱们(来|负责)?', evidence):
         return sentence_speaker, 'speaker'
     return '', ''
 
 
+def _filter_deadline(raw, evidence):
+    """从候选时间串里只保留原文明确说出、且不是纯工期的截止时间片段。
+
+    例：原文“按7天来排，月底前必须交” → 规则抠出“月底前、7天”，只留“月底前”；
+    原文“总工期60个月，其中施工准备9个月” → 全是纯工期，返回空串。
+    """
+    raw = ' '.join(str(raw or '').split())[:60]
+    if not raw:
+        return ''
+    normalized_evidence = _normalize(evidence)
+    tokens = [t.strip() for t in re.split(r'[、,，/及和或]', raw) if _normalize(t)]
+    kept = []
+    for token in tokens:
+        norm = _normalize(token)
+        if not norm or norm not in normalized_evidence:
+            continue
+        if _DEADLINE_ONLY_DURATION.match(norm):
+            continue
+        if not _DEADLINE_HINT.search(token):
+            continue
+        kept.append(token)
+    return '、'.join(kept)
+
+
 def _resolve_deadline(raw_deadline, evidence):
-    """截止时间：模型给的必须在原句出现，否则用规则从原句里抠，抠不到留空。"""
+    """截止时间：模型给的必须在原句出现且像截止时间，否则用规则从原句里抠并过滤纯工期，抠不到留空。"""
     from modules.text_analyzer import _extract_deadline_text
 
     raw = ' '.join(str(raw_deadline if raw_deadline is not None else '').split())[:60]
-    if raw and _normalize(raw) and _normalize(raw) in _normalize(evidence):
-        return raw
-    return _extract_deadline_text(evidence) or ''
+    kept = _filter_deadline(raw, evidence) if raw else ''
+    if kept:
+        return kept
+    fallback = _extract_deadline_text(evidence) or ''
+    return _filter_deadline(fallback, evidence) if fallback else ''
 
 
 def _locate_source(text, sentences, raw_source=None):
@@ -450,14 +557,22 @@ def extract_structured_items(segments, use_model=True):
         return None
 
     lines = build_numbered_lines(sentences)
-    chunks = select_chunks(lines)
-    merged = {'decisions': [], 'actions': [], 'dropped': 0, 'chunks': len(chunks)}
+    try:
+        from config import Config
+        max_chunks = int(getattr(Config, 'EXTRACT_MAX_CHUNKS', 12) or 12)
+        max_chars = int(getattr(Config, 'EXTRACT_CHUNK_CHARS', _CANDIDATE_CHARS) or _CANDIDATE_CHARS)
+    except Exception:
+        max_chunks, max_chars = 12, _CANDIDATE_CHARS
+    chunks = select_chunks(lines, max_chars=max_chars, max_chunks=max_chunks)
+    merged = {'decisions': [], 'actions': [], 'dropped': 0, 'chunks': len(chunks),
+              'invalid_chunks': 0}
     for chunk in chunks:
         prompt = build_extraction_prompt(chunk)
         raw = _generate_json(model, tokenizer, prompt)
         data = parse_model_json(raw)
         if not isinstance(data, dict):
             merged['dropped'] += 1
+            merged['invalid_chunks'] += 1
             continue
         grounded = validate_and_ground(data, sentences)
         merged['dropped'] += grounded.get('dropped', 0)
@@ -588,6 +703,11 @@ def run_extraction(meeting_id, use_model=True):
             if result is None:
                 print(f'[纪要抽取] 会议 {meeting_id} 大模型不可用，保留规则版要点')
                 return None
+            chunks_total = int(result.get('chunks') or 0)
+            invalid_chunks = int(result.get('invalid_chunks') or 0)
+            if chunks_total > 0 and invalid_chunks >= chunks_total:
+                print(f'[纪要抽取] 会议 {meeting_id} 模型未返回可解析的结果，保留原要点')
+                return None
 
             changed = False
             counts = {}
@@ -600,11 +720,11 @@ def run_extraction(meeting_id, use_model=True):
                 if _has_human_edits(existing):
                     counts[kind] = {'added': 0, 'total': len(existing), 'kept': 'human_edited'}
                     continue
-                if not incoming:
-                    counts[kind] = {'added': 0, 'total': len(existing)}
-                    continue
-                merged, added = merge_items(existing, incoming, kind)
-                if added > 0 or merged != _coerce_existing(existing, kind):
+                # 模型已按全场候选逐块校验：它的结果为准，替换规则版/上一轮机器条目
+                # （规则版会把工期当截止时间、把机构/普通词当负责人，不能让它残留）。
+                # 人工确认的会议、带 human_edited 的类别已在上方跳过，不会被覆盖。
+                merged, added = merge_items([], incoming, kind)
+                if merged != _coerce_existing(existing, kind):
                     setattr(meeting, attr, json.dumps(merged, ensure_ascii=False))
                     changed = True
                 counts[kind] = {'added': added, 'total': len(merged)}

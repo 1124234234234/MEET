@@ -27,6 +27,7 @@ import uuid
 
 from modules.audio_io import DEFAULT_SR
 from modules.funasr_transcriber import FunASRRealtimeTranscriber
+from modules.task_queue import analysis_queue
 
 # 会话与结果表
 _sessions = {}
@@ -327,7 +328,48 @@ def stop_session(session_id, *, app, socketio=None, on_done=None):
                     entry.update(status='failed', progress=-1,
                                  message=f'分析失败: {exc}', updated_at=time.time())
 
-    threading.Thread(target=_worker, daemon=True).start()
+    # 实时录音停止后的「整段重识别 + 说话人分离 + 评分」和上传分析一样重：
+    # 必须进同一个全局 FIFO 队列，避免边录音边把 CPU 占满，也避免多人同时收尾挤爆内存。
+    # _worker 本身逻辑不变；这里只是让它先在队列里等到名额再执行。
+    def _on_wait(ahead, position, running):
+        with _lock:
+            entry = _results.get(session_id)
+            if entry is not None and entry.get('status') == 'analyzing':
+                entry.update(
+                    message=(f'排队中，前方还有 {ahead} 场，轮到后自动开始（录音已保存）'
+                             if ahead > 0 else '已进入分析队列，即将开始分析…'),
+                    progress=10,
+                    queued=True,
+                    queue_position=position,
+                    updated_at=time.time(),
+                )
+
+    def _on_start():
+        with _lock:
+            entry = _results.get(session_id)
+            if entry is not None:
+                entry.update(
+                    message='正在用完整录音重新识别...',
+                    progress=10,
+                    queued=False,
+                    updated_at=time.time(),
+                )
+
+    def _queued_runner():
+        try:
+            analysis_queue.submit_and_wait(
+                ('realtime', session_id), _worker, label=f'realtime-{session_id}',
+                on_wait=_on_wait, on_start=_on_start,
+            )
+        except Exception as exc:
+            print(f'[实时转写] HTTP 会话 {session_id} 入队/等待异常: {exc}')
+            with _lock:
+                entry = _results.get(session_id)
+                if entry is not None and entry.get('status') == 'analyzing':
+                    entry.update(status='failed', progress=-1,
+                                 message=f'分析失败: {exc}', updated_at=time.time())
+
+    threading.Thread(target=_queued_runner, daemon=True).start()
     return info
 
 
@@ -344,6 +386,9 @@ def get_result(session_id):
         'meeting_id': entry['meeting_id'],
         'result': entry['result'],
     }
+    if entry.get('queued'):
+        payload['queued'] = True
+        payload['queue_position'] = entry.get('queue_position')
     if entry['status'] == 'recording':
         transcriber = _sessions.get(session_id)
         if transcriber is not None:

@@ -155,7 +155,13 @@ def analyze_audio(
             _update(progress_callback, 40, '正在进行说话人分离...')
             t0 = time.time()
             try:
-                speaker_segments = speaker_diarization.speaker_diarization_simple(audio_path)
+                try:
+                    from config import Config
+                    diarization_timeout = int(getattr(Config, 'SPEAKER_DIARIZATION_TIMEOUT', 180) or 180)
+                except Exception:
+                    diarization_timeout = 180
+                speaker_segments = speaker_diarization.speaker_diarization_simple(
+                    audio_path, timeout=diarization_timeout)
                 if speaker_segments:
                     segments = speaker_diarization.assign_speakers_to_segments(
                         segments, speaker_segments

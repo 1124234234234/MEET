@@ -811,3 +811,21 @@ bge-small-zh-v1.5 句向量余弦相似度；与关键词命中（权重 10 分�
     - 验证：新增 `tests/test_diarization_scaling.py` 22/22 通过（不加载模型）；
       `test_speaker_recognition.py` 18/18、`test_minutes_quality.py` 44/44 回归通过；
       py_compile 通过；`run_all_tests.py` 登记（现 20 个测试文件）。
+
+61. **四项遗留问题改进：并发排队、长会议说话人精修、证据式摘要、全场要点抽取（2026-12-23）**：
+    - 改动前备份：`backup/voice-reco_backup_*.zip` + `backup/meeting_analysis_*.db` + git tag（已推送）；
+    - ④并发排队：新增 `modules/task_queue.py`（FIFO，`ANALYSIS_MAX_CONCURRENT` 默认 1）并接入上传、
+      reanalyze、实时停止后的整段重识别；progress 返回 `status=queued` / `queue_position` /
+      `queue_ahead`；新增 `GET /api/analysis-queue`；前端显示“排队中，前方还有 N 场”。
+      `tests/test_task_queue.py` 27/27；
+    - ①说话人精修：`_build_refine_windows` + `_refine_labels_with_regions`（2s/1s 细窗口，
+      `SPEAKER_REFINE_MAX_WINDOWS=900`，超时 300 秒）。会议 115：546 段/71.0 秒 → 57 段/156.6 秒，
+      人数 6 一致；无人工真值，仅粗粒度可用。`tests/test_long_diarization_refine.py` 19/19；
+    - ②证据式摘要：`_full_coverage_digest` + `_qwen_summarize_evidence` + `_verify_summary_evidence`。
+      会议 115 探针 3 句通过 2 句（1 句因 6.17% 不在原文片段被拒）；未覆盖结尾全部议题。
+      `tests/test_summary_evidence.py` 38/38；
+    - ③全场要点抽取：候选句=线索词+上下文、8 块、模型结果替换机器条目、负责人/截止时间收紧。
+      会议 115 探针 943.7 秒，dropped 5 / invalid 1，decisions 0、actions 10（含“回答折旧问题”
+      这类问答噪声，需人工编辑/确认）。`tests/test_minutes_extraction.py` 88/88、
+      `test_minutes_quality.py` 44/44、`test_meeting_documents.py` 74/74 回归通过；
+    - py_compile、node --check 通过；`run_all_tests.py` 23 个文件；文档同步。

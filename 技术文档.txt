@@ -1582,3 +1582,74 @@
       CPU（本次仅测 2 路）。
     - 局限：步长 12s 后说话人边界变粗（每段 VAD 约 1 个 1.5s 窗口），抽查发现
       少数同一回答标签跳变、不同发言者同标；长音频说话人只做到粗粒度可用。
+
+11.19 四项遗留问题改进：并发排队、长会议说话人精修、证据式摘要、全场要点抽取（2026-12-23）
+
+  用户要求：先不换模型，按 ④并发排队 → ①长会议说话人边界 → ②摘要覆盖率与时间/数字
+  校验 → ③决定/要求/负责人抽取 依次解决。改动前已备份（backup/ 源码 zip + DB 副本 +
+  git tag，并推送到远端）。本轮不换模型，全部用现有 Qwen2.5-1.5B + bge-small + CAM++。
+
+  ④ 并发排队（modules/task_queue.py 新增；app.py / modules/realtime_api.py /
+     templates/index.html / config.py 配合）
+    - AnalysisQueue：进程内 FIFO；submit(key, func, label, on_wait, on_start)、
+      submit_and_wait、state(key)、cancel(key)、snapshot()、wait_until_idle()、configure()；
+      max_concurrent 默认 ANALYSIS_MAX_CONCURRENT=1（16GB 纯 CPU 机器）；同 key 运行或排队中
+      再提交返回 duplicate（路由层 409）；单任务异常不卡队列，队列空后工作线程退出。
+    - 接入：上传分析与 POST /api/meetings/<id>/reanalyze 在任务体内统一 submit；
+      /api/meetings/<id>/progress 在排队时返回 status=queued、queue_position（等待队列第几位）、
+      queue_ahead（前方场数，含正在跑的，on_wait 回调回填）；新增 GET /api/analysis-queue；
+      实时 stop_session 的整段重识别用 submit_and_wait(key=('realtime', sid)) 等名额，
+      /api/realtime/result/<sid> 带 queue_position。
+    - 前端：进度框显示“排队中，前方还有 N 场”，排队等待不计入分析超时（上传/实时轮询两处）。
+    - 测试：tests/test_task_queue.py 27/27（并发上限、FIFO 顺序、重复 key、on_wait 位置、
+      cancel、异常后继续、submit_and_wait、configure 扩容）。
+
+  ① 长会议两阶段说话人精修（modules/speaker_diarization.py / config.py）
+    - 第一遍仍用粗窗口（预算 1200，自动步长）聚出人数与声纹质心；
+    - 第二遍新增 _build_refine_windows（按 VAD 区间：≤2s 整段一窗，长区间 2s 窗/1s 步长，
+      总数超 SPEAKER_REFINE_MAX_WINDOWS=900 时等间隔合并成组）、_refine_labels_with_regions
+      （新窗口逐批提取 CAM++ 嵌入，按余弦相似度归到最近质心；失败/单簇返回 None 沿用粗结果）；
+    - SPEAKER_DIARIZATION_TIMEOUT 默认 180→300 秒；
+    - 实测会议 115（58 分钟）：粗粒度 546 段 / 71.0 秒 → 精修后 57 段 / 156.6 秒，人数 6 人
+      一致。局限：无人工标注真值，给不出逐字准确率；段数减少主要来自同一人连续发言被合并。
+
+  ② 长会议摘要全程覆盖 + 逐句证据核对（modules/text_analyzer.py；tests/test_summary_evidence.py 38/38）
+    - 触发：use_model 且 len(text) > COVERAGE_DIGEST_LIMIT(1600)。输入 digest =
+      _full_coverage_digest(text, sentences, limit=1300 if facts else None)：按句序等分
+      4~12 段，每段用 TextRank 挑 1~2 句原句，带〔第i段〕标记（旧版只均匀抽 34 句，58 分钟
+      会议实际只看前 11 分钟）；
+    - 模型只输出 JSON [{"text": 摘要句, "evidence": 原文摘录}]（EVIDENCE_MAX_NEW_TOKENS=420）；
+    - _locate_evidence_span(evidence, source)：先精确子串，否则在 1.0/1.3/1.6 倍窗口按二元组
+      重合找最可信片段；_verify_summary_evidence 逐条要求：每句 8~220 字、定位重合率
+      ≥ EVIDENCE_MIN_LOCATE_RATIO(0.55)、摘要句与定位片段字重合度 ≥ EVIDENCE_MIN_GROUNDING(0.15)、
+      摘要句里的数字/单位/时刻/星期必须出现在定位到的原文片段里；拒绝句打印原因；
+    - 全拒、整体 audit_numeric_consistency 不通过或幻觉检测不通过 → 退回抽取式摘要；
+    - 真实探针（会议 115）：首版 3 句仅 1 句通过（模型改写的摘录不是原文严格子串；数字
+      “6.17%”在模型摘录里有、原文无 → 改为用定位后的原文片段核对 + 加模糊定位）；
+      调整后 3 句通过 2 句（「十四五期间，长江电力装机规模…」「关于购售电合同，公司积极
+      推进长期合同签订工作。」），1 句因 6.17% 不在原文片段被拒；
+    - 局限：仍未覆盖结尾全部议题；摘要句“都有出处”不等于“面面俱到”。
+
+  ③ 决定/要求抽取全场化 + 更严校验（modules/minutes_extractor.py / config.py；
+     tests/test_minutes_extraction.py 88/88）
+    - 候选句：_CANDIDATE_CUE 线索词 + 前后各 1 句上下文、保留原行号；select_candidate_lines；
+      select_chunks 预算 EXTRACT_CHUNK_CHARS=1800、EXTRACT_MAX_CHUNKS=12，预算不够按线索密度
+      选块，无线索退回全选；58 分钟会议 587 句 → 105 线索句 + 上下文 245 行 → 8 块；
+    - 人名：_looks_like_person_owner / _owner_in_assignment_context；只认 SPEAKER/发言人N、
+      指派语境（由/请/交给/交由/安排 + 人名；句首或标点后的「王经理负责/李总牵头」）、
+      第一人称回退为句说话人；拒绝机构泛称（省级价格主管部门）与普通词（其中施工）；
+    - 截止时间：_filter_deadline 顿号拆段逐段要求原文出现且带时间线索、非纯工期（60个月）；
+      _resolve_deadline 过滤模型值 + 规则兜底；
+    - 合并语义改为“以模型校验结果为准”：run_extraction 该类模型可解析时用
+      merge_items([], incoming, kind) 替换该类规则/上一轮机器条目（不覆盖 human_edited /
+      minutes_confirmed）；所有块解析失败则不改动原要点；模型明确空数组时清掉该类机器条目；
+    - 真实探针（会议 115，8 块）：耗时 943.7 秒（约 15.7 分钟），dropped 5、invalid_chunks 1、
+      decisions 0（业绩说明会，宁缺毋滥）、actions 10；deadline 全空；负责人多回退为句说话人
+      本人（source=speaker），有一条 SPEAKER_00 与句说话人 SPEAKER_01 不一致（explicit，模型
+      给的编号不可全信）；「回答折旧问题」「回答关于容量调整」等问答被写成要求——1.5B 召回
+      噪声，需人工“编辑 / 确认”把关；
+    - 回归：test_minutes_quality 44/44、test_meeting_documents 74/74、test_summary_evidence
+      38/38、test_long_diarization_refine 19/19、test_task_queue 27/27、test_minutes_extraction
+      88/88；py_compile、内联 JS node --check 通过；tests/run_all_tests.py 默认计划 23 个文件；
+      文档：README / API_DOC / 部署说明 / 技术文档 / 功能检验报告 同步。
+    - 未做（留给下一步）：换更大模型（用户要求先解决这四件事再考虑）；说话人边界仍无人工真值评测。

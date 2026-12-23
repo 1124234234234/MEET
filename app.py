@@ -29,6 +29,10 @@ db.init_app(app)
 from models import Meeting, Transcription, KnowledgeBase, ComplianceReport, ScoreWeight
 from modules.meeting_detector import count_participants, analyze_participation_distribution
 from modules import meeting_store, minutes_extractor, minutes_writer
+from modules.task_queue import analysis_queue
+
+# 整场分析并发上限（上传 / 重新分析 / 实时收尾共用同一个 FIFO 队列）
+analysis_queue.configure(app.config.get('ANALYSIS_MAX_CONCURRENT', 1))
 
 # 实时转写的 Socket.IO 事件必须在模块导入时就注册。
 # 旧实现把注册放在 __main__ 分支里，导致用 flask run / gunicorn / 其它启动器
@@ -257,14 +261,16 @@ def create_meeting():
     db.session.add(meeting)
     db.session.commit()
 
-    thread = threading.Thread(
-        target=_process_meeting_async,
-        args=(meeting.id, original_path, enable_diarization, enable_compliance),
-        daemon=True,
-    )
-    thread.start()
-
-    return jsonify({'code': 200, 'message': '分析已开始', 'meeting_id': meeting.id})
+    queue_info = _enqueue_meeting_analysis(
+        meeting.id, original_path, enable_diarization, enable_compliance)
+    payload = {'code': 200, 'message': '分析已开始', 'meeting_id': meeting.id}
+    if queue_info.get('state') == 'queued' and queue_info.get('ahead', 0) > 0:
+        payload['message'] = f"已上传并排队，前方还有 {queue_info['ahead']} 场，轮到后自动开始分析"
+        payload['queue'] = {
+            'position': queue_info.get('position', 1),
+            'ahead': queue_info.get('ahead', 0),
+        }
+    return jsonify(payload)
 
 
 def _persist_meeting_documents(meeting_id, compliance=None):
@@ -600,11 +606,84 @@ def _process_meeting_async(meeting_id, audio_path, enable_diarization, enable_co
                     print(f'Meeting {meeting_id}: 生成失败纪要失败: {doc_exc}')
 
 
+def _enqueue_meeting_analysis(meeting_id, audio_path, enable_diarization=True, enable_compliance=True):
+    """把一场会议的分析放到底层 FIFO 队列（上传分析 / 重新分析共用）。
+
+    排队期间进度显示「排队中，前方还有 N 场，轮到后自动开始」；真正开始时由
+    `_process_meeting_async` 内的 update_progress 接管正常阶段文案。
+    """
+    key = ('meeting', meeting_id)
+
+    def _on_wait(ahead, position, running):
+        message = (f'排队中，前方还有 {ahead} 场，轮到后自动开始' if ahead > 0
+                   else '已进入分析队列，即将开始分析…')
+        analysis_progress[meeting_id] = {
+            'progress': 0,
+            'message': message,
+            'queued': True,
+            'queue_position': position,
+            'queue_ahead': ahead,
+        }
+        try:
+            socketio.emit('analysis_progress', {
+                'meeting_id': meeting_id, 'progress': 0, 'message': message,
+                'queued': True, 'queue_position': position, 'queue_ahead': ahead,
+            })
+        except Exception:
+            pass
+
+    def _on_start():
+        analysis_progress[meeting_id] = {'progress': 1, 'message': '开始分析...'}
+        try:
+            socketio.emit('analysis_progress', {
+                'meeting_id': meeting_id, 'progress': 1, 'message': '开始分析...',
+            })
+        except Exception:
+            pass
+
+    def _job():
+        _process_meeting_async(meeting_id, audio_path, enable_diarization, enable_compliance)
+
+    info = analysis_queue.submit(
+        key, _job, label=f'meeting-{meeting_id}', on_wait=_on_wait, on_start=_on_start)
+    if info.get('state') == 'queued':
+        _on_wait(info['ahead'], info['position'], 0)
+    elif info.get('state') == 'duplicate':
+        print(f'Meeting {meeting_id}: 已在分析队列中，忽略重复提交')
+    return info
+
+
 @app.route('/api/meetings/<int:meeting_id>/progress')
 def get_analysis_progress(meeting_id):
-    """获取分析进度"""
-    progress = analysis_progress.get(meeting_id, {'progress': 0, 'message': '等待中...'})
+    """获取分析进度（排队中时返回还要等几场）。"""
+    progress = dict(analysis_progress.get(meeting_id, {'progress': 0, 'message': '等待中...'}))
+    queue_state = analysis_queue.state(('meeting', meeting_id))
+    if queue_state.get('state') == 'queued':
+        ahead = queue_state['ahead']
+        progress.update(
+            progress=0,
+            queued=True,
+            queue_position=queue_state['position'],
+            queue_ahead=ahead,
+            message=(f'排队中，前方还有 {ahead} 场，轮到后自动开始' if ahead > 0
+                     else '已进入分析队列，即将开始分析…'),
+        )
     return jsonify({'code': 200, 'data': progress})
+
+
+@app.route('/api/analysis-queue')
+def get_analysis_queue():
+    """查看整场分析队列的当前状态（诊断/运维用）。"""
+    snapshot = analysis_queue.snapshot()
+    clean = {
+        'max_concurrent': snapshot['max_concurrent'],
+        'running': [{'meeting': None, 'label': item['label'], 'elapsed': item['elapsed']}
+                    for item in snapshot['running']],
+        'pending': [{'label': item['label'], 'position': item['position'],
+                     'ahead': item['ahead']}
+                    for item in snapshot['pending']],
+    }
+    return jsonify({'code': 200, 'data': clean})
 
 
 # ---------------------------------------------------------------- 实时转写（HTTP）
@@ -928,6 +1007,7 @@ def delete_meeting(meeting_id):
     meeting_store.delete_meeting_files(type('M', (), {'audio_path': audio_path})())
 
     analysis_progress.pop(meeting_id, None)
+    analysis_queue.cancel(('meeting', meeting_id))
     return jsonify({'code': 200, 'message': '删除成功'})
 
 
@@ -959,25 +1039,19 @@ def reanalyze_meeting(meeting_id):
     meeting.minutes_confirmed_at = None
     db.session.commit()
 
-    analysis_progress[meeting_id] = {'progress': 0, 'message': '已排入重新分析...'}
-    try:
-        socketio.emit('analysis_progress', {
-            'meeting_id': meeting_id, 'progress': 0, 'message': '已排入重新分析...',
-        })
-    except Exception:
-        pass
-
-    thread = threading.Thread(
-        target=_process_meeting_async,
-        args=(meeting_id, audio_path, True, True),
-        daemon=True,
-        name=f'reanalyze-{meeting_id}',
-    )
-    thread.start()
-    print(f'Meeting {meeting_id}: 已按用户请求重新分析')
+    queue_info = _enqueue_meeting_analysis(meeting_id, audio_path, True, True)
+    if queue_info.get('state') == 'duplicate':
+        return jsonify({'code': 409, 'message': '该会议已在分析队列中，请等待完成'}), 409
+    queued = queue_info.get('state') == 'queued' and queue_info.get('ahead', 0) > 0
+    message = (f"已排入重新分析，前方还有 {queue_info.get('ahead', 0)} 场" if queued
+               else '已开始重新分析')
+    print(f'Meeting {meeting_id}: 已按用户请求重新分析（{queue_info.get("state")}）')
     return jsonify({
         'code': 200,
-        'message': '已开始重新分析',
+        'message': message,
+        'queued': queued,
+        'queue': ({'position': queue_info.get('position', 1),
+                   'ahead': queue_info.get('ahead', 0)} if queued else None),
         'data': {'meeting_id': meeting_id, 'status': 'processing'},
     })
 

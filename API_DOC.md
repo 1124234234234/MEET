@@ -315,6 +315,9 @@ GET /api/meetings/{meeting_id}/progress
 
 `progress` 为 `-1` 表示分析失败，`message` 含失败原因。
 
+排队时返回 `status: "queued"`、`queue_position`（在等待队列中的第几位）与 `queue_ahead`
+（前方还有几场，含正在跑的那场）；排队不计入分析超时。
+
 ### 3.4 获取会议详情
 
 ```
@@ -444,15 +447,19 @@ POST /api/meetings/{meeting_id}/extract
 }
 ```
 
-模型输出受以下约束，校验不过的条目直接丢弃（不会覆盖既有规则版条目）：
+模型只看候选句（线索词 + 前后各 1 句上下文），按 1800 字 / 最多 12 块覆盖整场
+（`EXTRACT_MAX_CHUNKS`、`EXTRACT_CHUNK_CHARS` 可调）。模型输出受以下约束，校验不过的条目直接丢弃；
+某一类模型成功返回时以校验后的结果替换该类机器条目（人工改过的带 `human_edited`、
+已确认的会议不覆盖；全部块都解析失败时本次不改动原要点）：
 
 - `source` 必须是内容依据的那一行行号；缺失/越界时在全部句子里找最贴合、且内容对得上原文的一行；
 - 内容与原文的字覆盖率需 ≥ 0.55，原文里的数字（60% → 40%）与中文时间/数量说法
   （下周三、两周…）必须原样出现在依据里；
 - 疑问句（？、吗/呢结尾、有没有、是否、能不能…）不算决定或要求；
-- `owner` 仅接受原文明确出现的人名（或“由 XX 负责/牵头”）或该句发言人本人
-  （我/我们/我方/这边 → `SPEAKER_xx`）；`deadline` 仅接受原文里明确说出的时间，
-  填错会被原文规则值替换/置空；
+- `owner` 仅接受 `SPEAKER_xx`/`发言人N`、原文里“由/请/交给/交由/安排 + 人名”或句首/标点后的
+  “王经理负责 / 李总牵头”这类指派、或该句发言人本人（我/我们/我方 → `SPEAKER_xx`）；
+  机构泛称（如“省级价格主管部门”）与普通词不算；`deadline` 必须是原文连续出现且带时间
+  线索的说法（“60个月”这类纯工期不算）；
 - 与已有条目字面相似度 ≥ 0.5 视为重复，仅补齐缺失的依据字段；已有条目带
   `human_edited` 或会议已 `minutes_confirmed` 时不再自动改动。
 
@@ -461,6 +468,28 @@ POST /api/meetings/{meeting_id}/extract
 - 没有转写内容：`400`（`会议没有可用的转写内容`）
 - 会议不存在：`404`
 - 已有一个抽取任务在跑时再次调用：返回 `200`，`message` 为 `AI 正在抽取中，请稍候`（`extract_pending` 仍为 `true`）
+
+### 3.10 分析队列快照
+
+```
+GET /api/analysis-queue
+```
+
+返回当前分析队列快照：`max_concurrent`（并发上限）、`running`（运行中，每项 `label` 如
+`meeting-115`/`realtime-<sid>`、`elapsed` 运行秒数）、`pending`（等待中，每项 `label`、
+`position` 等待队列第几位、`ahead` 前方场数）。上传分析、重新分析、实时录音停止后的整段
+重识别共用这个 FIFO 队列，并发上限为 `ANALYSIS_MAX_CONCURRENT`（默认 1）。
+
+```json
+{
+  "code": 200,
+  "data": {
+    "max_concurrent": 1,
+    "running": [{"meeting": null, "label": "meeting-115", "elapsed": 42.1}],
+    "pending": [{"label": "meeting-116", "position": 1, "ahead": 1}]
+  }
+}
+```
 
 ---
 

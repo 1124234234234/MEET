@@ -67,6 +67,11 @@ class Config:
     REALTIME_SESSION_IDLE_SECONDS = _env_float('REALTIME_SESSION_IDLE_SECONDS', 1800.0)
     REALTIME_MAX_SESSIONS = int(os.environ.get('REALTIME_MAX_SESSIONS', '16') or 16)
 
+    # 整场分析任务（上传分析 / 重新分析 / 实时录音结束后的整段重识别）的并发上限：
+    # 默认 1 场，其余按提交先后先进先出排队，进度接口会显示「排队中，前方还有 N 场」。
+    # 内存/CPU 更充裕的机器可在启动前设置环境变量 ANALYSIS_MAX_CONCURRENT=2。
+    ANALYSIS_MAX_CONCURRENT = max(1, int(os.environ.get('ANALYSIS_MAX_CONCURRENT', '1') or 1))
+
     # 实时转写的“识别中”预览与实时语义合规：
     #   REALTIME_INTERIM_SECONDS        缓冲里的话还没说定时，隔多久先给一行灰色“识别中”
     #                                   （只做预览，不写入分句历史、不参与合规/落库）
@@ -90,6 +95,11 @@ class Config:
     # 整场说话人分离的嵌入窗口数上限：长音频超过后自动加大窗口步长（1.5s 窗长不变），
     # 避免嵌入/聚类耗时与内存随会议时长暴涨。设 0 关闭自适应。
     SPEAKER_EMBED_MAX_WINDOWS = int(os.environ.get('SPEAKER_EMBED_MAX_WINDOWS', '1200') or 1200)
+    # 长音频两阶段分离：第一遍粗步长聚类定人数与声纹质心，第二遍按 VAD 语音
+    # 区间细粒度重新归属（边界贴合停顿），精修窗口数上限；设 0 关闭精修。
+    SPEAKER_REFINE_MAX_WINDOWS = int(os.environ.get('SPEAKER_REFINE_MAX_WINDOWS', '900') or 900)
+    # 整场说话人分离超时保护（秒）：长音频含粗聚类 + 精修，默认放宽到 300s。
+    SPEAKER_DIARIZATION_TIMEOUT = int(os.environ.get('SPEAKER_DIARIZATION_TIMEOUT', '300') or 300)
 
     # ASR 热词（行业词汇增强）：空格分隔，会与知识库关键词合并后交给识别引擎，
     # 同时注册进 jieba 词典（避免「中国人寿」被切成「中国」+「人寿」）。
@@ -123,6 +133,9 @@ class Config:
     CORS_ORIGINS = _csv_env('CORS_ORIGINS')
     TRUST_PROXY = os.environ.get('TRUST_PROXY', '').lower() in {'1', 'true', 'yes'}
     PRELOAD_MODELS = os.environ.get('PRELOAD_MODELS', 'true').lower() in {'1', 'true', 'yes'}
+    # 纪要要点抽取：长会议候选句分块预算（块数上限 / 每块字符数）
+    EXTRACT_MAX_CHUNKS = int(os.environ.get('EXTRACT_MAX_CHUNKS', '12') or 12)
+    EXTRACT_CHUNK_CHARS = int(os.environ.get('EXTRACT_CHUNK_CHARS', '1800') or 1800)
     
     SCORE_WEIGHTS = {
         'semantic_similarity': 40,

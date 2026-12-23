@@ -16,6 +16,7 @@
 - pyannote 是可选增强（需要 HF_TOKEN 且能联网下载），默认关闭，避免在
   离线环境下长时间重试卡住；开启方式：set ENABLE_PYANNOTE=1。
 """
+import math
 import os
 import threading
 import warnings
@@ -161,6 +162,90 @@ def _choose_hop(regions, max_windows=MAX_EMBED_WINDOWS):
             if _count_windows(regions, hop) <= max_windows:
                 return hop
     return HOP_SECONDS_CHOICES[-1]
+
+
+def _build_refine_windows(regions, max_windows=None, target_seconds=2.0,
+                          step_seconds=1.0):
+    """
+    构造第二阶段精修用的细粒度窗口。
+
+    按 VAD 语音区间切：短区间整个作为一个窗口（边界正好落在停顿处），
+    长区间按 target_seconds 窗长 / step_seconds 步长滑动，保证窗口只覆盖语音。
+    总数超过 max_windows 时按等间隔分组（把相邻细窗口合并成组），兜底控制开销。
+    """
+    units = []
+    for region_start, region_end in regions:
+        start = float(region_start)
+        end = float(region_end)
+        duration = end - start
+        if duration < 0.3:
+            continue
+        if duration <= target_seconds:
+            units.append((round(start, 3), round(end, 3)))
+            continue
+        pos = start
+        while pos + 0.3 < end:
+            units.append((round(pos, 3), round(min(pos + target_seconds, end), 3)))
+            if pos + target_seconds >= end:
+                break
+            pos += step_seconds
+    if max_windows and max_windows > 0 and len(units) > max_windows:
+        stride = int(math.ceil(len(units) / float(max_windows)))
+        merged = []
+        for index in range(0, len(units), stride):
+            group = units[index:index + stride]
+            merged.append((group[0][0], max(item[1] for item in group)))
+        units = merged
+    return units
+
+
+def _refine_labels_with_regions(y, sr, regions, labels, embeddings,
+                                max_windows=900, batch_size=32,
+                                cancel_event=None):
+    """
+    第二阶段精修：保留第一遍聚类得到的说话人数与声纹质心，在更细的
+    VAD 语音区间粒度上重新提取嵌入并归属到最近质心（余弦相似度），
+    输出边界更贴合说话人切换位置的窗口与标签。
+
+    返回 (windows, labels) 或 None（失败/不可用时调用方沿用粗粒度结果）。
+    """
+    try:
+        labels = np.asarray(labels, dtype=int)
+        embeddings = np.asarray(embeddings, dtype=np.float32)
+        if embeddings.ndim != 2 or len(labels) != len(embeddings):
+            return None
+        unique = np.unique(labels)
+        if len(unique) < 2:
+            return None
+        centroids = []
+        for label in unique:
+            members = embeddings[labels == label]
+            centroid = members.mean(axis=0)
+            norm = float(np.linalg.norm(centroid))
+            if norm < 1e-8:
+                return None
+            centroids.append(centroid / norm)
+        centroids = np.asarray(centroids, dtype=np.float32)
+
+        fine_windows = _build_refine_windows(regions, max_windows=max_windows)
+        if not fine_windows:
+            return None
+        if cancel_event is not None and cancel_event.is_set():
+            return None
+        result = _speaker_model_embeddings(
+            y, sr, fine_windows, batch_size=batch_size, min_windows=1)
+        if result is None:
+            return None
+        kept_windows, fine_embeddings = result
+        if len(kept_windows) == 0:
+            return None
+        similarities = fine_embeddings @ centroids.T
+        fine_labels = np.asarray(unique[np.argmax(similarities, axis=1)], dtype=int)
+        fine_labels = _smooth_labels(fine_labels, size=3)
+        return kept_windows, fine_labels
+    except Exception as exc:
+        print(f'[说话人分离] 第二阶段精修失败，沿用粗粒度结果: {exc}')
+        return None
 
 
 def _speaker_model_embeddings(y, sr, windows, batch_size=32, min_windows=3):
@@ -790,6 +875,21 @@ def diarize(audio_path=None, num_speakers=None, regions=None, audio=None, sr=DEF
     if _cancelled():
         return []
 
+    # 长音频判定：细步长窗口数超过预算 → 第一遍用了加大的步长（边界较粗），
+    # 满足条件时做第二阶段精修（按 VAD 语音区间重新归属，边界贴合停顿）。
+    try:
+        from config import Config as _RefineConfig
+        embed_budget = int(getattr(_RefineConfig, 'SPEAKER_EMBED_MAX_WINDOWS', MAX_EMBED_WINDOWS) or 0)
+        refine_budget = int(getattr(_RefineConfig, 'SPEAKER_REFINE_MAX_WINDOWS', 900) or 0)
+    except Exception:
+        embed_budget = MAX_EMBED_WINDOWS
+        refine_budget = 900
+    needs_refine = bool(
+        use_model and refine_budget > 0 and embed_budget > 0
+        and _count_windows(regions, HOP_SECONDS) > embed_budget
+        and embeddings.shape[1] == 192
+    )
+
     max_speakers = MAX_SPEAKERS
     try:
         from config import Config
@@ -825,8 +925,27 @@ def diarize(audio_path=None, num_speakers=None, regions=None, audio=None, sr=DEF
         elif len(np.unique(labels)) <= 1:
             labels = np.zeros(len(windows), dtype=int)
 
-    turns = _windows_to_turns(windows, labels)
-    turns = _absorb_short_turns(turns)
+    refined = None
+    if needs_refine and len(np.unique(labels)) >= 2 and not _cancelled():
+        t_refine = time.time()
+        refined = _refine_labels_with_regions(
+            y, DEFAULT_SR, regions, labels, embeddings,
+            max_windows=refine_budget, cancel_event=cancel_event)
+        if refined is not None:
+            print(f'  [说话人分离] 第二阶段精修：细窗口 {len(refined[0])} 个，'
+                  f'用时 {time.time()-t_refine:.1f}s')
+        else:
+            print('  [说话人分离] 第二阶段精修未生效，沿用粗粒度结果')
+        if _cancelled():
+            return []
+
+    if refined is not None:
+        fine_windows, fine_labels = refined
+        turns = _windows_to_turns(fine_windows, fine_labels, merge_gap=1.0)
+        turns = _absorb_short_turns(turns, min_duration=0.5)
+    else:
+        turns = _windows_to_turns(windows, labels)
+        turns = _absorb_short_turns(turns)
 
     segments = _relabel_by_first_appearance(turns)
     print(f'  [说话人分离] 输出 {len(segments)} 段，用时 {time.time()-t0:.1f}s')

@@ -393,7 +393,7 @@ def _spoken_to_written(text):
         written,
     )
     written = re.sub(
-        rf'([{_CN_NUM_CHARS}]+)(的?)(个月|分钟|小时|秒|天|周|年|月|日|人|位|条|个|次|份|项|台|元)',
+        rf'([{_CN_NUM_CHARS}]+)(的?)(个月|分钟|小时|秒|天|周|年|月|日|人|位|条|个|次|份|项|台|元|季度)',
         lambda match: (
             (_cn_number(match.group(1)) or match.group(1))
             + match.group(2) + match.group(3)
@@ -1346,9 +1346,9 @@ def _audit_number_tokens(text):
         tokens.append('v' + match.group(1))
     unit_pattern = re.compile(
         r'(\d+(?:\.\d+)?)\s*(万|亿)?\s*'
-        r'(个月|分钟|小时|秒|天|周|月|年|日|号|人|位|条|个|次|份|项|台|元|期|%|GB|MB|KB|星期)')
+        r'(个月|分钟|小时|秒|天|周|月|年|日|号|人|位|条|个|次|份|项|台|元|期|%|GB|MB|KB|星期|季度)')
     for match in unit_pattern.finditer(normalized):
-        if match.start() > 0 and normalized[match.start() - 1] == '第':
+        if match.start() > 0 and normalized[match.start() - 1] == '第' and match.group(3) != '季度':
             continue
         value = float(match.group(1))
         multiplier = match.group(2)
@@ -1392,6 +1392,45 @@ def audit_numeric_consistency(generated, source):
         'generated': generated_tokens,
         'source': sorted(source_tokens),
     }
+
+
+def _audit_time_tokens(text):
+    """
+    提取「时刻 / 星期」这类时间表述，用于核对摘要句有没有把不同位置的
+    时间拼错（「上午九点」写成「下午三点」、「周三」写成「周四」）。
+    日期与时长由 _audit_number_tokens 负责（年/月/日/季度/小时…）。
+    单独的「N点」有歧义（「三点意见」），没有时段词或分钟/刻时不当作时刻。
+    """
+    normalized = _spoken_to_written(text or '')
+    tokens = []
+    clock = re.compile(
+        r'(凌晨|早上|早晨|上午|中午|下午|傍晚|晚上|夜里|今晚|明晚|明早)?\s*'
+        r'(\d{1,2}|[零〇一二两三四五六七八九十]{1,3})\s*[点时時]'
+        r'\s*(半|一刻|三刻|\d{1,2}\s*分?)?')
+    for match in clock.finditer(normalized):
+        period, hour_raw, extra = match.group(1), match.group(2), (match.group(3) or '').strip()
+        if not period and not extra:
+            continue
+        try:
+            hour = int(hour_raw) if hour_raw.isdigit() else int(_cn_number(hour_raw) or -1)
+        except Exception:
+            continue
+        if hour < 0 or hour > 24:
+            continue
+        extra = re.sub(r'\s+', '', extra).replace('分', '')
+        if extra.isdigit():
+            extra = str(int(extra))
+        tokens.append(f'{(period or "")}{hour}点{extra}')
+    for match in re.finditer(
+            r'(凌晨|早上|早晨|上午|中午|下午|傍晚|晚上|夜里|今晚|明晚|明早)?\s*(\d{1,2})[:：](\d{2})',
+            normalized):
+        tokens.append(f'{(match.group(1) or "")}{int(match.group(2))}点{int(match.group(3))}')
+    for match in re.finditer(r'(星期|礼拜|周)([一二三四五六日天])', normalized):
+        weekday = {'一': '1', '二': '2', '三': '3', '四': '4', '五': '5',
+                   '六': '6', '七': '7', '日': '7', '天': '7'}.get(match.group(2))
+        if weekday:
+            tokens.append('周' + weekday)
+    return tokens
 
 
 def _summary_facts_from_insights(insights, max_chars=360):
@@ -2343,6 +2382,326 @@ def _coverage_digest(text, sentences, limit=None):
     return '。'.join(sentences[i] for i in indices)[:limit]
 
 
+# ------------------------------------------------------------------ 长会议证据式摘要
+# 长会议的问题不只是「模型只看到抽样」：小模型还容易把原文不同位置的信息
+# 拼成一句（例如原文分别说了「二零二三」和别的年份的「一季度」，摘要写成
+# 「2023年第一季度」）。只检查「数字在全文里出现过」拦不住这种张冠李戴。
+# 因此长会议改走证据式摘要：模型必须为每一句摘要给出原文摘录，逐句核对
+# 数字/单位/时刻都在它自己的摘录里，且摘录确实是输入中的连续原文。
+EVIDENCE_MAX_NEW_TOKENS = 420
+EVIDENCE_MIN_ITEM_CHARS = 8
+EVIDENCE_MAX_ITEM_CHARS = 220
+# 摘要句与摘录的字符二元组重合度下限（粗粒度防自由发挥；真实输出校准后定）
+EVIDENCE_MIN_GROUNDING = 0.15
+_SUMMARY_QUOTE_STRIP = re.compile(r'[\s，。；：、！？,.;:!?"\'“”‘’（）()【】\[\]…—\-]')
+
+
+def _normalize_quote(text):
+    return _SUMMARY_QUOTE_STRIP.sub('', text or '')
+
+
+def _full_coverage_digest(text, sentences, limit=None):
+    """
+    为长会议准备「覆盖全程」的要点串。
+
+    与 _coverage_digest 的均匀抽样不同：先把全文按句子序号等分成若干时间区段
+    （段数随预算变化，4~12 段），每个区段用 TextRank 挑出 1~2 句原句作为代表，
+    再按时间顺序拼起来。开头、中段、结尾都有实质内容进入模型，同时输入长度
+    不会超过预算（CPU 预填充慢）。
+    """
+    limit = limit or COVERAGE_DIGEST_LIMIT
+    if len(text) <= limit:
+        return text
+    if not sentences:
+        return _coverage_digest(text, sentences, limit=limit)
+
+    total = len(sentences)
+    n_windows = max(4, min(12, limit // 130))
+    n_windows = max(1, min(n_windows, total))
+    per_window = max(24, limit // n_windows - 5)
+    blocks = []
+    seen = set()
+    for i in range(n_windows):
+        start = i * total // n_windows
+        end = (i + 1) * total // n_windows
+        seg = sentences[start:end]
+        if not seg:
+            continue
+        try:
+            ranked = extract_key_sentences_from_list(seg, top_n=min(2, len(seg)))
+        except Exception:
+            ranked = []
+        picked = []
+        used = 0
+        for sent in list(ranked or []) + seg[:1] + seg[-1:]:
+            s = (sent or '').strip()
+            if len(s) < 6:
+                continue
+            key = _normalize_quote(s)
+            if not key or key in seen:
+                continue
+            if picked and used + len(s) > per_window:
+                continue
+            picked.append(s.rstrip('。') + '。')
+            used += len(s)
+            seen.add(key)
+            if used >= per_window:
+                break
+        if picked:
+            blocks.append(f'〔第{i + 1}/{n_windows}段〕' + ''.join(picked))
+    digest = '\n'.join(blocks)
+    return digest[:limit] if len(digest) > limit else digest
+
+
+def _qwen_summarize_evidence(text, max_length=300, facts=None):
+    """长会议证据式摘要：要求模型只输出 [{"text": 摘要句, "evidence": 原文摘录}] JSON。"""
+    model, tokenizer = get_qwen_model()
+    if model is None:
+        return None
+
+    try:
+        import torch
+        system_prompt = (
+            "你是会议摘要助手。只输出一个 JSON 数组，不要输出解释、前后缀或 Markdown 代码块。"
+        )
+        parts = []
+        if facts:
+            parts.append(f"结构化依据（必须与之一致）：\n{facts}")
+        parts.append(f"会议内容（已按时间顺序分成 {text.count('〔第')} 段，每段给的是关键原句）：\n{text}")
+        parts.append(
+            "请为这场会议写一段摘要，要求：\n"
+            f"1. 摘要共 3~6 句、合计不超过 {int(max_length)} 字，按时间顺序覆盖会议开头、中段、结尾的主要内容；\n"
+            "2. 输出 JSON 数组，每个元素形如 {\"text\": \"摘要中的一句话\", \"evidence\": \"支撑这句话的原文\"}；\n"
+            "3. evidence 从上面的会议内容里复制一句或连续的一小段原文（15~100字），"
+            "可删去「呃、啊」等口语虚词，但不得改写实词、不得把不同段落或不同位置的内容拼在一起；\n"
+            "4. text 里出现的数字、时间、人名、单位必须都能在它自己的 evidence 里找到，且写法与原文一致"
+            "（例如原文是「百分之六点一七八四」，不要改写成「6.17%」）；拿不准的数字就不要写；\n"
+            "5. 使用第三人称，语言正式简洁；只输出 JSON 数组。"
+        )
+        user_prompt = "\n\n".join(parts)
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+        prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        inputs = tokenizer(prompt, return_tensors='pt', truncation=True, max_length=2048)
+        inputs = {key: value.to(model.device) for key, value in inputs.items()}
+        max_new_tokens = max(160, min(EVIDENCE_MAX_NEW_TOKENS, int(max_length) * 3))
+        with _qwen_generate_lock, torch.inference_mode():
+            outputs = model.generate(
+                **inputs,
+                max_new_tokens=max_new_tokens,
+                do_sample=False,
+                num_beams=1,
+                pad_token_id=tokenizer.eos_token_id,
+                repetition_penalty=1.1,
+            )
+            result = tokenizer.decode(outputs[0][inputs['input_ids'].shape[1]:],
+                                      skip_special_tokens=True)
+        return result.strip()
+    except Exception as e:
+        print(f"[摘要模型] Qwen2.5证据式摘要生成失败: {e}")
+        return None
+
+
+def _parse_evidence_json(raw):
+    """宽松解析模型输出的 JSON 数组；解析不出返回 None。"""
+    if not raw:
+        return None
+    s = raw.strip()
+    s = re.sub(r'^```[A-Za-z]*\s*', '', s)
+    s = re.sub(r'\s*```\s*$', '', s)
+    start = s.find('[')
+    end = s.rfind(']')
+    if start < 0 or end <= start:
+        return None
+    body = s[start:end + 1]
+    fixed = (body.replace('，', ',').replace('：', ':').replace('；', ';')
+             .replace('“', '"').replace('”', '"').replace('‘', "'").replace('’', "'"))
+    fixed = re.sub(r',\s*\]', ']', fixed)
+    fixed = re.sub(r',\s*}', '}', fixed)
+    for candidate in (body, fixed, fixed.replace("'", '"')):
+        try:
+            data = json.loads(candidate)
+        except Exception:
+            data = None
+        if isinstance(data, list):
+            return [item for item in data if isinstance(item, dict)]
+    items = []
+    for match in re.finditer(r'\{[^{}]*\}', body, re.S):
+        chunk = match.group(0)
+        try:
+            item = json.loads(chunk)
+        except Exception:
+            try:
+                item = json.loads(chunk.replace('，', ',').replace('：', ':').replace("'", '"'))
+            except Exception:
+                continue
+        if isinstance(item, dict):
+            items.append(item)
+    return items or None
+
+
+def _grounding_ratio(text, evidence):
+    """摘要句中字符二元组有多少能在其 evidence 里找到（粗粒度防胡编）。"""
+    a = _normalize_quote(text)
+    b = _normalize_quote(evidence)
+    if len(a) < 2:
+        return 0.0
+    grams = [a[i:i + 2] for i in range(len(a) - 1)]
+    hit = sum(1 for g in grams if g in b)
+    return hit / len(grams)
+
+
+# 实测 Qwen2.5-1.5B 给出的「原文摘录」常删掉「呃、啊」或略改一两个字，不是严格子串。
+# 因此先在原文里为摘录定位最接近的连续片段，再对「定位到的原文片段」做核对；
+# 不能把模型的摘录直接当成原文（否则数字/时间校验就失去依据）。
+EVIDENCE_MIN_LOCATE_RATIO = 0.55
+EVIDENCE_LOCATE_FACTORS = (1.0, 1.3, 1.6)
+
+
+def _normalize_with_map(text):
+    """归一化（去空白和标点），并保留每个归一化字符在原文中的下标。"""
+    chars, idx = [], []
+    for i, ch in enumerate(text or ''):
+        if _SUMMARY_QUOTE_STRIP.match(ch):
+            continue
+        chars.append(ch)
+        idx.append(i)
+    return ''.join(chars), idx
+
+
+def _best_window_hits(ev_grams, src_norm, w):
+    """在 src_norm 上滑一个宽 w 的窗口，返回与摘录二元组集合重合最多的 (命中数, 起点)。"""
+    uniq = set(ev_grams)
+    if w < 2 or w > len(src_norm):
+        return 0, 0
+    src_grams = [src_norm[i:i + 2] for i in range(len(src_norm) - 1)]
+    cnt = {}
+    for i in range(w - 1):
+        g = src_grams[i]
+        if g in uniq:
+            cnt[g] = cnt.get(g, 0) + 1
+    cur = len(cnt)
+    best, best_start = cur, 0
+    for start in range(1, len(src_norm) - w + 1):
+        out = src_grams[start - 1]
+        if out in uniq:
+            c = cnt[out] - 1
+            if c:
+                cnt[out] = c
+            else:
+                del cnt[out]
+        inn = src_grams[start + w - 2]
+        if inn in uniq:
+            cnt[inn] = cnt.get(inn, 0) + 1
+        cur = len(cnt)
+        if cur > best:
+            best, best_start = cur, start
+    return best, best_start
+
+
+def _locate_evidence_span(evidence, source):
+    """
+    为模型给出的摘录在原文中定位最接近的连续片段。
+    摘录本身是原文子串时直接返回；否则窗口宽度取摘录长度的 1.0/1.3/1.6 倍
+    （模型压缩虚词后窗口往往比摘录长），取与摘录二元组重合最多的窗口。
+    返回 (原文片段, 重合率)；定位不到返回 ('', 0.0)。
+    """
+    ev = _normalize_quote(evidence)
+    if len(ev) < 6 or not source:
+        return '', 0.0
+    src_norm, idx = _normalize_with_map(source)
+    pos = src_norm.find(ev)
+    if pos >= 0 and len(idx) >= pos + len(ev):
+        return source[idx[pos]: idx[pos + len(ev) - 1] + 1], 1.0
+    ev_grams = [ev[i:i + 2] for i in range(len(ev) - 1)]
+    n_uniq = len(set(ev_grams)) or 1
+    best_ratio, best_span = 0.0, ''
+    for factor in EVIDENCE_LOCATE_FACTORS:
+        w = int(round(len(ev) * factor))
+        if w > len(src_norm):
+            w = len(src_norm)
+        if w < 2:
+            continue
+        hits, start = _best_window_hits(ev_grams, src_norm, w)
+        if start + w - 1 >= len(idx):
+            continue
+        ratio = hits / n_uniq
+        if ratio > best_ratio:
+            best_ratio = ratio
+            best_span = source[idx[start]: idx[start + w - 1] + 1]
+    return best_span, min(1.0, best_ratio)
+
+
+def _verify_summary_evidence(items, source):
+    """
+    逐条核对模型给出的 (摘要句, 原文摘录)：
+      - 在模型所见会议内容里为 evidence 定位最接近的连续原文片段（模型常删掉
+        「呃、啊」等虚词，不能用严格子串）；定位不上或相似度过低则丢弃；
+      - 摘要句中的数字/单位、时刻、星期必须出现在「定位到的原文片段」里
+        （以原文为准，不以模型改写过的摘录为准）；
+      - 摘要句与定位片段的字符二元组重合度过低（疑似自由发挥）则丢弃。
+    返回 (accepted, rejected)；accepted 元素为 {'text','evidence'}。
+    """
+    accepted, rejected = [], []
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        text = str(item.get('text') or '').strip()
+        evidence = str(item.get('evidence') or '').strip()
+        if not text:
+            continue
+        reason = ''
+        if len(text) < EVIDENCE_MIN_ITEM_CHARS or len(text) > EVIDENCE_MAX_ITEM_CHARS:
+            reason = '摘要句长度不合适'
+        elif len(evidence) < 8:
+            reason = '缺少原文摘录'
+        else:
+            span, ratio = _locate_evidence_span(evidence, source)
+            if not span or ratio < EVIDENCE_MIN_LOCATE_RATIO:
+                reason = f'摘录无法定位到原文（相似度 {ratio:.2f}）'
+            else:
+                evidence_numbers = set(_audit_number_tokens(span))
+                missing_numbers = [t for t in _audit_number_tokens(text) if t not in evidence_numbers]
+                evidence_times = set(_audit_time_tokens(span))
+                missing_times = [t for t in _audit_time_tokens(text) if t not in evidence_times]
+                if missing_numbers:
+                    reason = f'数字/单位不在原文片段中 {missing_numbers}'
+                elif missing_times:
+                    reason = f'时间不在原文片段中 {missing_times}'
+                elif _grounding_ratio(text, span) < EVIDENCE_MIN_GROUNDING:
+                    reason = '摘要句与原文片段重合度过低'
+        if reason:
+            rejected.append({'text': text, 'reason': reason})
+        else:
+            accepted.append({'text': text, 'evidence': span})
+    return accepted, rejected
+
+
+def _summarize_long_with_evidence(text, digest, max_length, facts):
+    """长会议走证据式摘要；任何一步核对不过就返回 None（调用方退回抽取式）。"""
+    raw = _qwen_summarize_evidence(digest, max_length=max_length, facts=facts)
+    items = _parse_evidence_json(raw)
+    if not items:
+        print('[摘要模型] Qwen2.5证据式摘要未返回可解析的 JSON，改用抽取式摘要')
+        return None
+    accepted, rejected = _verify_summary_evidence(items, digest)
+    for bad in rejected:
+        print(f'[摘要模型] 丢弃未通过核对的摘要句：{bad.get("reason")} | {bad.get("text", "")[:40]}')
+    if rejected and not accepted:
+        print('[摘要模型] Qwen2.5证据式摘要全部未通过核对，改用抽取式摘要')
+        return None
+    candidate = ''.join(item['text'].rstrip('。') + '。' for item in accepted)
+    audit = audit_numeric_consistency(candidate, text)
+    if len(candidate) <= 20 or _is_hallucinated(candidate, text) or not audit['ok']:
+        print(f'[摘要模型] Qwen2.5证据式摘要整体核对未通过 {audit.get("missing")}，改用抽取式摘要')
+        return None
+    print(f'[摘要模型] Qwen2.5证据式摘要通过核对：{len(accepted)} 句，丢弃 {len(rejected)} 句，'
+          f'引用原文 {sum(len(i["evidence"]) for i in accepted)} 字')
+    return candidate
+
+
 def text_models_enabled():
     """是否启用大模型生成摘要（由 config.ENABLE_TEXT_MODELS 控制）。"""
     try:
@@ -2433,8 +2792,14 @@ def generate_summary(text, max_length=500, language='zh', use_model=None,
     # ====== 第二步：尝试大模型生成摘要（Qwen2.5优先，mT5备选） ======
     model_summary = None
     facts = _summary_facts_from_insights(insights)
-    if use_model:
-        # 用覆盖全文的抽样文本，避免长会议只总结开头；有结构化依据时略收窄 digest，
+    if use_model and len(text) > COVERAGE_DIGEST_LIMIT:
+        # 长会议：全程分段时间区段要点 + 证据式摘要（每句摘要必须给出原文摘录并通过核对）
+        digest = _full_coverage_digest(text, sentences, limit=1300 if facts else None)
+        model_summary = _summarize_long_with_evidence(text, digest, max_length, facts)
+        if not model_summary:
+            print('[摘要] 长会议证据式摘要不可用，改用抽取式摘要')
+    elif use_model:
+        # 短会议：输入就是全文（≤1600 字），沿用单次摘要；有结构化依据时略收窄 digest，
         # 避免把事实依据挤出 2048 token 的输入窗口。
         digest = _coverage_digest(text, sentences, limit=1300 if facts else None)
         # 优先Qwen2.5
