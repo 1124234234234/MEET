@@ -42,6 +42,10 @@ _MEETING_COLUMNS = [
     ('recorder', 'TEXT'),
     # 归纳好的纪要正文（JSON 列表）
     ('minutes_body', 'TEXT'),
+    # 人工给说话人起的名字（JSON 对象）
+    ('speaker_names', 'TEXT'),
+    # 人工确认纪要要点的时间
+    ('minutes_confirmed_at', 'DATETIME'),
 ]
 
 

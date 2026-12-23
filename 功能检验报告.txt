@@ -753,3 +753,36 @@ bge-small-zh-v1.5 句向量余弦相似度；与关键词命中（权重 10 分�
        test_long_audio_stability 34/34、test_realtime 17/17、
        test_realtime_http 24/24（改为轮询 live.history 验证推流与入库）；
        Python 编译与内联 JS 检查通过；文档同步（README/API_DOC/部署说明/技术文档）。
+
+59. **纪要要点：Qwen 受约束抽取 + 人工编辑/确认 + 说话人改名**（2026-12-23）：
+    - 背景：90 多场历史会议里决定非空仅 1 场、要求非空仅 1 场，绝大多数纪要只有
+      空段或规则关键词碰出来的少量条目；负责人/截止时间常为空。
+    - 新增 `modules/minutes_extractor.py`：转写分句编号后交给本地 Qwen2.5-1.5B
+      输出 JSON（决定 text/source；要求 task/owner/deadline/source），程序逐条落回原文：
+      * `_is_grounded`：字覆盖率 ≥0.55、数字原样；`_numbering_matches`：时间说法与
+        中文数字量词（两周、下周三、三天…）必须原样出现在依据里；
+      * `_QUESTION_CUE` 排除问句/商量口气（决定与要求都适用）；
+      * `_locate_source`：source 缺失/越界/对不上原文时自动在全部句子里找最贴合且
+        通过校验的一行，找不到即丢弃；
+      * 负责人只接受原文显式人名或该句发言人（我/我们/我方→SPEAKER_xx），
+        截止时间只接受原文里出现的规则时间；
+      * 去重合并，只增不改（原有规则/人工条目保留），上限 8 决定 / 10 要求；
+        `human_edited` 或纪要已确认时不再自动改动。
+    - 接口：`POST /api/meetings/<id>/extract` 后台抽取（约 2~4 分钟），
+      `GET /api/meetings/<id>` 带 `extract_pending` / `speaker_names` /
+      `minutes_confirmed_at`，`PUT /api/meetings/<id>` 新增 `decisions` /
+      `action_items` / `speaker_names` / `minutes_confirmed`；改完立刻重写文档。
+      模型不可用/未启用时保留规则版要点（不报错）。
+    - 数据：`Meeting.speaker_names`、`Meeting.minutes_confirmed_at`；纪要/概要/全文
+      中说话人按改名映射显示「姓名（SPEAKER_xx）」，要点表“负责人”同步替换。
+    - 前端：详情弹窗新增「纪要要点」编辑（决定/要求增删改、负责人/截止时间、
+      「AI 重新抽取要点」、「保存并确认纪要」、抽取中 2~4 分钟提示与轮询）和
+      说话人改名输入；所有用户输入经 escapeHtml 输出。
+    - 实测（会议 104，274 秒、38 段、2 块）：Qwen 单次约 209 秒；严格校验后一次
+      产出 3 条带原文依据、说话人与时间的要求（知识库自动入库·12月15日/2周内；
+      三个新增需求并行开发·2周内；全链路联调·下周一/11月30日前），决定 0 条；
+      召回随运行有波动，AI 抽取作为规则版+人工编辑的补充。
+    - 验证：新增 `tests/test_minutes_extraction.py` 70/70 通过（不加载大模型）；
+      `test_minutes_quality.py` 44/44、`test_meeting_documents.py` 74/74；
+      py_compile、内联 JS `node --check` 通过；`run_all_tests.py` 计入
+      （现 19 个测试文件）；README / API_DOC / 部署说明 / 技术文档 已同步。

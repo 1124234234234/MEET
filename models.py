@@ -29,6 +29,10 @@ class Meeting(db.Model):
     # 归纳好的纪要正文条目（JSON 列表，分析时由大模型+规则生成并缓存，
     # 重新生成文档时直接复用，不再重复跑模型）
     minutes_body = db.Column(db.Text)
+    # 人工给说话人起的名字（JSON 对象：{"SPEAKER_00": "张经理"}）
+    speaker_names = db.Column(db.Text)
+    # 人工确认纪要要点（决定/要求/负责人）的时间；未确认为 NULL
+    minutes_confirmed_at = db.Column(db.DateTime)
     created_at = db.Column(db.DateTime, default=datetime.now)
     updated_at = db.Column(db.DateTime, onupdate=datetime.now)
 
@@ -57,6 +61,8 @@ class Meeting(db.Model):
             'location': self.location or '',
             'host': self.host or '',
             'recorder': self.recorder or '',
+            'speaker_names': json.loads(self.speaker_names) if self.speaker_names else {},
+            'minutes_confirmed_at': self.minutes_confirmed_at.isoformat() if self.minutes_confirmed_at else None,
             'created_at': self.created_at.isoformat()
         }
 

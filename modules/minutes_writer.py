@@ -32,6 +32,7 @@ Windows 记事本 / Excel 直接打开不会乱码。
 import json
 import os
 import re
+import threading
 import time
 from datetime import datetime
 
@@ -59,6 +60,21 @@ _RECORDER_FALLBACK = '会议室智能合规分析系统（自动转写）'
 # 公文分条用中文序号
 _CN_NUMBERS = ['一', '二', '三', '四', '五', '六', '七', '八', '九', '十',
                '十一', '十二', '十三', '十四', '十五', '十六', '十七', '十八', '十九', '二十']
+
+# 正在后台改写纪要正文的会议 id：上传收尾的“纪要抽取”线程要等它先结束，
+# 避免大模型改写把 (text, speaker, time) 里的措辞/条目覆盖掉。
+_refining_ids = set()
+_refining_lock = threading.Lock()
+
+
+def is_refining(meeting_id):
+    """该会议的纪要正文是否仍在后台由大模型改写。"""
+    try:
+        key = int(meeting_id)
+    except (TypeError, ValueError):
+        return False
+    with _refining_lock:
+        return key in _refining_ids
 
 
 def _as_list(value):
@@ -135,23 +151,23 @@ def _item_text(item):
     return str(item or '').strip()
 
 
-def _action_display(item):
+def _action_display(item, speaker_map=None):
     """概要里的待办展示：任务 +（负责人，截止时间）。"""
     if not isinstance(item, dict):
         return str(item).strip()
     task = str(item.get('task') or item.get('text') or '').strip().rstrip('。；;')
-    owner = _display_speaker(item.get('owner'))
+    owner = _display_speaker(item.get('owner'), speaker_map)
     deadline = str(item.get('deadline') or '').strip()
     meta = '，'.join(part for part in (owner, deadline) if part)
     return f'{task}（{meta}）' if meta else task
 
 
-def _decision_display(item):
+def _decision_display(item, speaker_map=None):
     """纪要/概要里的决议展示：结论 +（发言人，时间）。"""
     if not isinstance(item, dict):
         return str(item).strip()
     text = str(item.get('text') or item.get('task') or '').strip()
-    speaker = _display_speaker(item.get('speaker'))
+    speaker = _display_speaker(item.get('speaker'), speaker_map)
     moment = ''
     if item.get('time') is not None:
         try:
@@ -162,13 +178,70 @@ def _decision_display(item):
     return f'{text}（{suffix}）' if suffix else text
 
 
-def _display_speaker(name):
-    """SPEAKER_00 → 发言人1；真实姓名保持不变。"""
+def _speaker_map_of(meeting):
+    """读取人工改名的映射（SPEAKER_00 → 张经理），清洗后返回 dict。"""
+    raw = getattr(meeting, 'speaker_names', None)
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except Exception:
+            raw = None
+    if not isinstance(raw, dict):
+        return {}
+    result = {}
+    for key, value in raw.items():
+        key = str(key or '').strip()
+        value = str(value or '').strip()[:30]
+        if re.fullmatch(r'SPEAKER_\d+', key) and value:
+            result[key] = value
+    return result
+
+
+def _display_speaker(name, speaker_map=None):
+    """SPEAKER_00 → 发言人1（人工改过名则显示名字）；真实姓名保持不变。"""
     name = str(name or '').strip()
+    if speaker_map and name in speaker_map:
+        return speaker_map[name]
     match = re.fullmatch(r'SPEAKER_(\d+)', name)
     if match:
         return f'发言人{int(match.group(1)) + 1}'
     return name
+
+
+def _transcript_speaker(name, speaker_map=None):
+    """记录全文里的说话人：改过名显示名字，没改名的保留 SPEAKER_xx 原始编号。"""
+    name = str(name or '').strip()
+    if speaker_map and name in speaker_map:
+        return speaker_map[name]
+    return name
+
+
+EVIDENCE_QUOTE_MAX = 60
+
+
+def _evidence_head(item, speaker_map=None):
+    """依据的时间 + 发言人：[03:32] 发言人2。"""
+    if not isinstance(item, dict):
+        return ''
+    speaker = _display_speaker(item.get('speaker'), speaker_map)
+    moment = ''
+    if item.get('time') is not None:
+        try:
+            moment = format_clock(item.get('time'))
+        except (TypeError, ValueError):
+            moment = ''
+    return ' '.join(part for part in (f'[{moment}]' if moment else '', speaker) if part)
+
+
+def _evidence_suffix(item, speaker_map=None):
+    """决定条目下的一行原文依据：时间、说话人、原文片段（截断）。"""
+    head = _evidence_head(item, speaker_map)
+    quote = re.sub(r'\s+', ' ', str(item.get('evidence') or '') if isinstance(item, dict) else '').strip()
+    if len(quote) > EVIDENCE_QUOTE_MAX:
+        quote = quote[:EVIDENCE_QUOTE_MAX].rstrip('，,；; ') + '…'
+    if head and quote:
+        return f'{head}：{quote}'
+    return head or quote
 
 
 def _decision_sentence(item):
@@ -264,6 +337,7 @@ def build_summary_document(meeting, transcriptions, compliance=None):
 
     keywords = [str(k.get('word') if isinstance(k, dict) else k)
                 for k in _as_list(getattr(meeting, 'keywords', None))]
+    speaker_map = _speaker_map_of(meeting)
     topics = [str(t.get('topic') if isinstance(t, dict) else t)
               for t in _as_list(getattr(meeting, 'topics', None))]
     actions = _as_list(getattr(meeting, 'action_items', None))
@@ -274,7 +348,7 @@ def build_summary_document(meeting, transcriptions, compliance=None):
     for seg in transcriptions or []:
         speaker = seg.get('speaker') or 'SPEAKER_00'
         speakers[speaker] = speakers.get(speaker, 0) + 1
-    speaker_text = '、'.join(f'{_display_speaker(name)}（{count} 句）'
+    speaker_text = '、'.join(f'{_display_speaker(name, speaker_map)}（{count} 句）'
                             for name, count in sorted(speakers.items()))
     char_count = sum(len(seg.get('text') or '') for seg in transcriptions or [])
 
@@ -316,7 +390,7 @@ def build_summary_document(meeting, transcriptions, compliance=None):
 
     lines.append('## 二、待办事项')
     if actions:
-        lines.extend(f'{index}. {_action_display(item)}'
+        lines.extend(f'{index}. {_action_display(item, speaker_map)}'
                      for index, item in enumerate(actions, 1))
     else:
         lines.append('（本次会议未提取到明确的待办事项）')
@@ -324,7 +398,7 @@ def build_summary_document(meeting, transcriptions, compliance=None):
 
     lines.append('## 三、决议结论')
     if decisions:
-        lines.extend(f'{index}. {_decision_display(item)}'
+        lines.extend(f'{index}. {_decision_display(item, speaker_map)}'
                      for index, item in enumerate(decisions, 1))
     else:
         lines.append('（本次会议未提取到明确的决议结论）')
@@ -412,26 +486,26 @@ def _extract_deadline(item):
     return '、'.join(found[:2])
 
 
-def _action_table(actions):
+def _action_table(actions, speaker_map=None):
     """待办事项做成「事项 / 负责人 / 时间」表格。
 
     结构化条目（dict）直接使用抽取出的 owner/deadline；旧字符串条目仍走正则兜底。
     """
-    rows = [['事项', '负责人', '截止时间']]
+    rows = [['事项', '负责人', '截止时间', '依据（时间·发言人）']]
     for item in actions:
         if isinstance(item, dict):
             text = str(item.get('task') or item.get('text') or '').strip().rstrip('。；')
             if not text:
                 continue
-            owner = _display_speaker(item.get('owner')) or '—'
+            owner = _display_speaker(item.get('owner'), speaker_map) or '—'
             deadline = str(item.get('deadline') or '').strip() or '—'
-            rows.append([text, owner, deadline])
+            rows.append([text, owner, deadline, _evidence_head(item, speaker_map) or '—'])
             continue
         text = str(item).strip().rstrip('。；')
         if not _looks_like_action(text):
             continue
-        rows.append([text, _display_speaker(_extract_owner(text)) or '—',
-                     _extract_deadline(text) or '—'])
+        rows.append([text, _display_speaker(_extract_owner(text), speaker_map) or '—',
+                     _extract_deadline(text) or '—', '—'])
     return rows if len(rows) > 1 else None
 
 
@@ -596,6 +670,7 @@ def build_minutes_document(meeting, transcriptions, compliance=None, body=None):
     stamp_date = (created.strftime('%Y年%m月%d日')
                   if isinstance(created, datetime) else datetime.now().strftime('%Y年%m月%d日'))
     duration = getattr(meeting, 'duration', 0) or 0
+    speaker_map = _speaker_map_of(meeting)
 
     actions = _as_list(getattr(meeting, 'action_items', None))
     decisions = _as_list(getattr(meeting, 'decisions', None))
@@ -616,7 +691,7 @@ def build_minutes_document(meeting, transcriptions, compliance=None, body=None):
         info['count'] += 1
         info['chars'] += len(seg.get('text') or '')
     total_chars = max(1, sum(v['chars'] for v in speakers.values()))
-    speaker_parts = [f'{_display_speaker(name)}（{info["count"]} 句，'
+    speaker_parts = [f'{_display_speaker(name, speaker_map)}（{info["count"]} 句，'
                      f'{info["chars"] / total_chars * 100:.0f}%）'
                      for name, info in sorted(speakers.items())]
 
@@ -655,16 +730,19 @@ def build_minutes_document(meeting, transcriptions, compliance=None, body=None):
                 text = _item_text(item).rstrip('。；;')
                 if text:
                     lines.append(f'{index}. {text}。')
+                    suffix = _evidence_suffix(item, speaker_map)
+                    if suffix:
+                        lines.append(f'   - 依据：{suffix}')
             lines.append('')
             section_no += 1
 
-        table = _action_table(actions) if actions else None
+        table = _action_table(actions, speaker_map) if actions else None
         if table and len(table) > 1:
             lines.append(f'## {_CN_NUMBERS[section_no - 1]}、后续事项')
             for index, row in enumerate(table):
                 lines.append('| ' + ' | '.join(row) + ' |')
                 if index == 0:
-                    lines.append('| --- | --- | --- |')
+                    lines.append('| --- | --- | --- | --- |')
             lines.append('')
 
         lines.append('---')
@@ -720,16 +798,19 @@ def build_minutes_document(meeting, transcriptions, compliance=None, body=None):
             text = _decision_sentence(item)
             if text:
                 lines.append(f'{index}. {text}。')
+                suffix = _evidence_suffix(item, speaker_map)
+                if suffix:
+                    lines.append(f'   - 依据：{suffix}')
         lines.append('')
         section_no += 1
 
-    table = _action_table(actions) if actions else None
+    table = _action_table(actions, speaker_map) if actions else None
     if table and len(table) > 1:
         lines.append(f'## {_CN_NUMBERS[section_no - 1]}、会议要求')
         for index, row in enumerate(table):
             lines.append('| ' + ' | '.join(row) + ' |')
             if index == 0:
-                lines.append('| --- | --- | --- |')
+                lines.append('| --- | --- | --- | --- |')
         lines.append('')
         section_no += 1
 
@@ -794,13 +875,15 @@ def build_transcript_document(meeting, transcriptions):
                     if isinstance(created, datetime) else _MOMENT_PLACEHOLDER)
     duration = getattr(meeting, 'duration', 0) or 0
 
+    speaker_map = _speaker_map_of(meeting)
     speakers = sorted({(seg.get('speaker') or 'SPEAKER_00') for seg in transcriptions or []})
+    display_speakers = [_transcript_speaker(name, speaker_map) for name in speakers]
     char_count = sum(len(seg.get('text') or '') for seg in transcriptions or [])
 
     lines = [f'# {title} 会议记录（全文）', '']
     lines.append(f'会议名称：{title}')
     lines.append(f'时　　间：{created_text}（时长 {format_duration(duration)}）')
-    lines.append(f'出席人员：{str(len(speakers)) + " 人（" + "、".join(speakers) + "）" if speakers else "—"}')
+    lines.append(f'出席人员：{str(len(speakers)) + " 人（" + "、".join(display_speakers) + "）" if speakers else "—"}')
     lines.append('记录方式：FunASR paraformer-large 自动转写 + 标点恢复；'
                  '说话人由声纹聚类自动编号')
     lines.append(f'记录规模：{len(transcriptions or [])} 句，共 {char_count} 字')
@@ -812,7 +895,7 @@ def build_transcript_document(meeting, transcriptions):
         if not text:
             continue
         lines.append(f'[{format_clock(seg.get("start_time"))}] '
-                     f'{seg.get("speaker") or "SPEAKER_00"}：{text}')
+                     f'{_transcript_speaker(seg.get("speaker") or "SPEAKER_00", speaker_map)}：{text}')
     if not transcriptions:
         lines.append('（未识别到有效语音内容，无转写记录）')
     lines.append('')
@@ -880,7 +963,20 @@ def schedule_refinement(meeting_id, delay=0.0):
     """
     import threading
 
+    try:
+        refining_key = int(meeting_id)
+    except (TypeError, ValueError):
+        refining_key = None
+
     def _worker():
+        try:
+            _run_refinement()
+        finally:
+            if refining_key is not None:
+                with _refining_lock:
+                    _refining_ids.discard(refining_key)
+
+    def _run_refinement():
         try:
             time.sleep(delay)
         except Exception:
@@ -954,22 +1050,16 @@ def schedule_refinement(meeting_id, delay=0.0):
             print(f'[纪要] 会议 {meeting_id} 后台改写失败（保留规则版）: {exc}')
 
     try:
+        if refining_key is not None:
+            with _refining_lock:
+                _refining_ids.add(refining_key)
         thread = threading.Thread(target=_worker, daemon=True,
                                  name=f'minutes-refine-{meeting_id}')
         thread.start()
         return True
     except Exception as exc:
+        if refining_key is not None:
+            with _refining_lock:
+                _refining_ids.discard(refining_key)
         print(f'[纪要] 后台改写线程创建失败: {exc}')
         return False
-    files = []
-    for kind, name in (('minutes', MINUTES_NAME), ('summary', SUMMARY_NAME)):
-        path = os.path.join(directory, name)
-        exists = os.path.exists(path)
-        files.append({
-            'kind': kind,
-            'name': name,
-            'path': path,
-            'exists': exists,
-            'size': os.path.getsize(path) if exists else 0,
-        })
-    return {'directory': directory, 'files': files}

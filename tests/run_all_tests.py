@@ -22,7 +22,11 @@
      - 上传与识别解耦（入队即返回、按序处理、停止清空队列）
      - “识别中”灰色预览（只识别缓冲尾部、不落历史、定稿替换）
      - 实时语义合规（必传要点语义覆盖、风险话术模板、否定句不误报）
-  8. 历史模块单元测试（音频预处理 / 文本分析 / 合规检查）
+  8. 纪要要点受约束抽取与人工编辑（tests/test_minutes_extraction.py，不加载大模型）
+     - 决定/要求逐条落回原文行号，带时间点与原文依据；数字被改、编造、疑问句丢弃
+     - 负责人/截止时间校验兜底，第一人称归该句发言人
+     - 合并保护人工修改与已确认条目；编辑/确认/说话人改名/重新抽取接口
+  9. 历史模块单元测试（音频预处理 / 文本分析 / 合规检查）
 
 内存说明：
     每个测试进程都要自己加载一套模型（FunASR 声纹识别 + 标点 + 句向量，
@@ -212,6 +216,7 @@ def main():
     ('test_periodic_report.py', 300), ('test_topic_drift.py', 300),
     ('test_score_stability.py', 300),
     ('test_realtime_streaming.py', 300),
+    ('test_minutes_extraction.py', 300),
     ('test_realtime_segmentation.py', 300), ('test_summary_refinement.py', 300),
     ('test_long_audio_stability.py', 600),
     ('test_voice_pipeline.py', 2400), ('test_realtime_accuracy.py', 1800),

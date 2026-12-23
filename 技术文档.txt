@@ -1472,3 +1472,65 @@
       Python 编译、内联 JS node --check 通过。
     - tests/run_all_tests.py 计入 test_realtime_streaming.py（现 18 个测试文件）；
       README/API_DOC/部署说明 同步补充实时三项改进与环境变量。
+
+11.12 纪要要点：Qwen 受约束抽取 + 人工编辑/确认 + 说话人改名（2026-12-23）
+
+  问题：原“决定 / 要求 / 负责人”全靠规则版 extract_meeting_insights，依赖关键词命中，
+    90 多场历史会议里非空决定的只有 1 场、非空要求的 1 场；“负责人/截止时间”
+    多数为空或来自硬猜；纪要不像可用的纪要。
+
+  方案（新增 modules/minutes_extractor.py，app.py / templates/index.html /
+  modules/minutes_writer.py / modules/meeting_store.py / models.py 配合）：
+    - 抽取：把转写分句编号为 [行号] [mm:ss] 说话人: 内容，每块 ≤1200 字、≤4 块，
+      交给本地 Qwen2.5-1.5B（与摘要共用同一把锁，串行），要求只输出 JSON：
+      decisions[{text,source}]、actions[{task,owner,deadline,source}]。
+    - 校验（宁可漏、不误记）：_ground_decision / _ground_action 必须通过——
+      ① _is_grounded：字符覆盖率（去标点后）≥0.55，阿拉伯数字一个不差；
+      ② _numbering_matches：_extract_deadline_text 抽出的时间说法 + 中文数字量词
+         （_CN_NUMBER：两周/三天/两期/三个月…）必须原样出现在依据里
+         （防“下周三→下周五”“7天→七天”类改写）；
+      ③ _QUESTION_CUE（？、吗/呢、有没有、是否、能不能…）在决定和要求上都要排除；
+      ④ _locate_source：模型 source 越界或对不上原文时，在全部句子中找通过校验且
+         _text_similarity 最高的一行；找不到就丢弃并计入 dropped；
+      ⑤ owner 只接受原文显式人名（“由王经理负责/牵头”）或该句发言人
+         （我/我们/咱们/我方/这边 → SPEAKER_xx，_resolve_owner），deadline 只接受
+         原文里出现的规则时间（_extract_deadline_text），编造值被替换或置空。
+    - 提示词不加具体示例（实测示例会让 1.5B 模型只抽一条、召回下降）；强调“逐行扫描、
+      每一项都要带 source；疑问句不算”。
+    - 合并：validate_and_ground / extract_structured_items 内按字面相似度 ≥0.5 去重，
+      上限 8 决定 / 10 要求；merge_items 只增不改（保留规则/人工条目，仅补缺失的
+      speaker/time/evidence/owner/deadline）；human_edited 或 minutes_confirmed_at
+      存在时 run_extraction 不改该类。
+    - 后台：schedule_extraction（_pending_extraction 集合 + 锁，串行），
+      run_extraction 写库后调 minutes_writer.write_documents 刷新三份文档；
+      app.py POST /api/meetings/<id>/extract 立即返回（约 2~4 分钟），未完成/已确认/
+      无转写分别 409/409/400；GET 详情带 extract_pending、speaker_names、
+      minutes_confirmed_at；PUT 新增 decisions / action_items / speaker_names /
+      minutes_confirmed，改动要点/改名后旧的确认作废，并立刻重写文档。
+    - 数据：Meeting.speaker_names（Text，JSON，{"SPEAKER_01":"王经理"}）、
+      Meeting.minutes_confirmed_at（DateTime）；minutes_writer 渲染时用
+      speaker_names 把「SPEAKER_xx」替换为「姓名（SPEAKER_xx）」，要点表的
+      “负责人”同步改名；改名映射在后端 _clean_speaker_names 校验（键 SPEAKER_数字、
+      值 ≤30 字、≤50 项），decisions/action_items 经 _clean_manual_decisions /
+      _clean_manual_actions 清洗并打 human_edited。
+    - 前端：详情弹窗新增「纪要要点」编辑区（决定/要求增删改、负责人/截止时间输入、
+      「AI 重新抽取要点」按钮、抽取中提示 2~4 分钟并轮询详情）、说话人改名输入
+      （每行一个 SPEAKER_xx）、「保存并确认纪要」按钮与确认状态显示；
+      所有用户输入经 escapeHtml 输出。
+
+  实测与验证：
+    - Qwen 真实跑会议 104（274 秒、38 段、2 块）：约 209 秒/次；多次跑召回有波动
+      （首轮 210s：规则校验前 3 条决定含 1 条问句 + 1 条缺 source 要求被丢；
+      改严后一轮产出 3 条要求：知识库自动入库（12月15日、2周内）、三个新增需求
+      并行开发（2周内）、全链路联调（下周一、11月30日前），均带原句 evidence、
+      说话人与时间；决定 0 条）。结论：1.5B CPU 抽取只做“补充”，不能替代规则版
+      与人工编辑；界面保留手工入口。
+    - 新增 tests/test_minutes_extraction.py：70/70 通过（不加载大模型；假模型注入
+      + 临时库/临时 records 根）；覆盖编号分块/JSON 解析、决定与要求落原文、
+      疑问句/改数字/改中文时间/中文数量、自动定位 source、负责人与截止时间、
+      合并保护、run_extraction 落库+刷新文档+确认后跳过、HTTP GET/PUT/POST 校验。
+    - 回归：test_minutes_quality.py 44/44、test_meeting_documents.py 74/74；
+      py_compile 与内联脚本 node --check 通过；run_all_tests.py 计入
+      test_minutes_extraction.py（现 19 个测试文件）。
+    - 已知局限：Qwen2.5-1.5B 在 CPU 上单次抽取 3 分钟级，输出不稳定；目前只保证
+      “输出的一定能在原文找到依据”，不保证“原文里的决定/要求都被抽出来”。

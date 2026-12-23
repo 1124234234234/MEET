@@ -163,8 +163,9 @@ def test_structured_minutes_document():
                '输出可演示版本 | 王经理 | 周五' in minutes, minutes[:0])
         record('决议以正式“会议决定”章节呈现',
                '## 二、会议决定' in minutes and '知识库自动入库分两期' in minutes)
-        record('决议正文不显示说话人/时间来源',
-               'SPEAKER_01' not in minutes and '03:32' not in minutes)
+        record('决议带原文依据行（时间/发言人，不混在结论句里）',
+               '   - 依据：' in minutes and '[03:32] 发言人2' in minutes
+               and 'SPEAKER_01' not in minutes)
         record('概要也显示结构化待办负责人/时间',
                '输出可演示版本（王经理，周五）' in summary)
         record('概要的发言人也显示为发言人N',

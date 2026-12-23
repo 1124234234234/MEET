@@ -339,10 +339,21 @@ GET /api/meetings/{meeting_id}
       { "id": 1, "speaker": "SPEAKER_00", "text": "……",
         "start_time": 0.0, "end_time": 2.06, "confidence": 1.0, "language": "zh" }
     ],
+    "speaker_names": {"SPEAKER_01": "王经理"},
+    "minutes_confirmed_at": "2026-12-23T09:40:00",
+    "extract_pending": false,
     "compliance_report": { "total_score": 66.47, "score_level": "合格", "detailed_scores": {}, "……": "……" }
   }
 }
 ```
+
+- `speaker_names`：说话人改名映射（未改名时为 `{}`），纪要正文与要点/要求里的说话人、
+  `负责人` 会按它显示为「名字（SPEAKER_xx）」；
+- `minutes_confirmed_at`：纪要要点人工确认的时间，未确认为 `null`；
+- `extract_pending`：是否正在后台用 Qwen 抽取决定/要求（不落库，重启后归 false）；
+- `decisions` / `action_items` 条目除 `task/text`、`owner`、`deadline`、`speaker`、`time`、
+  `evidence` 外，人工改过的条目还可能带 `human_edited: true`，AI 抽取的带
+  `source: "qwen"`。
 
 ### 3.5 更新会议信息
 
@@ -351,7 +362,18 @@ PUT /api/meetings/{meeting_id}
 Content-Type: application/json
 ```
 
-可传 `title`、`summary`、`total_score`。请求体不是 JSON 对象时返回 400。
+可传 `title`、`summary`、`total_score`、`location`、`host`、`recorder`，以及
+纪要要点相关的字段。请求体不是 JSON 对象时返回 400。
+
+| 字段 | 说明 |
+| --- | --- |
+| `decisions` | 决定列表，对象数组或 JSON 字符串；每项至少带非空的 `text`（≤200 字），最多 8 条；也可带 `speaker`、`time`、`evidence`、`source`；保存后自动标记 `human_edited: true` |
+| `action_items` | 要求列表；每项至少带非空的 `task`（≤200 字），`owner`、`deadline` 各 ≤60 字，最多 10 条；保存后自动标记 `human_edited: true` |
+| `speaker_names` | 说话人改名映射对象或 JSON 字符串，最多 50 项；键必须是 `SPEAKER_数字`（如 `SPEAKER_01`），值去空白后最多 30 字，空值忽略 |
+| `minutes_confirmed` | `true` 记下确认时间；`false` 取消确认。两者都不传但改了上面任一字段时，旧的人工确认自动作废（需重新确认） |
+
+改了 `decisions` / `action_items` / `speaker_names` 或上述会议信息后，服务会立刻重写
+该会议的纪要/概要/全文三份文档（失败只记日志，接口仍返回 200）。
 
 ### 3.6 删除会议
 
@@ -402,6 +424,43 @@ POST /api/meetings/{meeting_id}/reanalyze
 - 会议正在分析中：`409`（`该会议正在分析中，请等待完成后再试`）
 - 原始音频文件不存在：`409`（`原始音频文件不存在，无法重新分析（可能已被清理或移动）`）
 - 会议不存在：`404`
+
+### 3.9 重新抽取纪要要点（Qwen，受约束）
+
+```
+POST /api/meetings/{meeting_id}/extract
+```
+
+把该会议已入库的转写分句编号后交给本地 Qwen 重新抽取决定/要求/负责人，立即返回
+（后台线程执行；CPU 上分钟级会议约 2~4 分钟）。完成后与既有条目去重合并、写库并
+刷新会议文档；状态可通过 `GET /api/meetings/{id}` 的 `extract_pending` 查看，
+本机同一时刻只跑一个抽取任务（`minutes_extractor` 内有锁 + pending 集合）。
+
+```json
+{
+  "code": 200,
+  "message": "已开始用 AI 重新抽取要点（约 2~4 分钟）",
+  "data": { "meeting_id": 104, "extract_pending": true }
+}
+```
+
+模型输出受以下约束，校验不过的条目直接丢弃（不会覆盖既有规则版条目）：
+
+- `source` 必须是内容依据的那一行行号；缺失/越界时在全部句子里找最贴合、且内容对得上原文的一行；
+- 内容与原文的字覆盖率需 ≥ 0.55，原文里的数字（60% → 40%）与中文时间/数量说法
+  （下周三、两周…）必须原样出现在依据里；
+- 疑问句（？、吗/呢结尾、有没有、是否、能不能…）不算决定或要求；
+- `owner` 仅接受原文明确出现的人名（或“由 XX 负责/牵头”）或该句发言人本人
+  （我/我们/我方/这边 → `SPEAKER_xx`）；`deadline` 仅接受原文里明确说出的时间，
+  填错会被原文规则值替换/置空；
+- 与已有条目字面相似度 ≥ 0.5 视为重复，仅补齐缺失的依据字段；已有条目带
+  `human_edited` 或会议已 `minutes_confirmed` 时不再自动改动。
+
+- 会议尚未分析完成：`409`（`会议尚未分析完成，暂不能抽取要点`）
+- 纪要要点已人工确认：`409`（`纪要要点已人工确认；如需重新抽取，请先编辑并仅保存一次（取消确认）`）
+- 没有转写内容：`400`（`会议没有可用的转写内容`）
+- 会议不存在：`404`
+- 已有一个抽取任务在跑时再次调用：返回 `200`，`message` 为 `AI 正在抽取中，请稍候`（`extract_pending` 仍为 `true`）
 
 ---
 

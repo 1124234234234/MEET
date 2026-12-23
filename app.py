@@ -1,5 +1,6 @@
 import os
 import json
+import re
 import subprocess
 import time
 import uuid
@@ -27,7 +28,7 @@ db.init_app(app)
 
 from models import Meeting, Transcription, KnowledgeBase, ComplianceReport, ScoreWeight
 from modules.meeting_detector import count_participants, analyze_participation_distribution
-from modules import meeting_store
+from modules import meeting_store, minutes_extractor, minutes_writer
 
 # 实时转写的 Socket.IO 事件必须在模块导入时就注册。
 # 旧实现把注册放在 __main__ 分支里，导致用 flask run / gunicorn / 其它启动器
@@ -204,6 +205,12 @@ def get_meeting(meeting_id):
         data['summary_pending'] = meeting_store.is_summary_pending(meeting_id)
     except Exception:
         data['summary_pending'] = False
+    # 纪要要点（决定/要求/负责人）是否仍在后台抽取 / 改写
+    try:
+        data['extract_pending'] = (minutes_extractor.is_extraction_pending(meeting_id)
+                                   or minutes_writer.is_refining(meeting_id))
+    except Exception:
+        data['extract_pending'] = False
 
     return jsonify({'code': 200, 'data': data})
 
@@ -557,6 +564,13 @@ def _process_meeting_async(meeting_id, audio_path, enable_diarization, enable_co
                     print(f'Meeting {meeting_id}: 排入后台摘要优化失败（保留快速版摘要）: {exc}')
                 # 纪要正文的大模型改写放后台：分析结果先给用户，几十秒后自动刷新文档
                 minutes_writer.schedule_refinement(meeting_id)
+                # 受约束的要点抽取（决定/要求/负责人，带原文时间点依据）也放后台：
+                # 等摘要 + 纪要正文改写结束后再跑，避免抢模型、也避免被改写覆盖；
+                # 人工确认/人工改过的条目不覆盖。
+                try:
+                    minutes_extractor.schedule_extraction(meeting_id)
+                except Exception as exc:
+                    print(f'Meeting {meeting_id}: 排入后台要点抽取失败（保留规则版要点）: {exc}')
             except Exception as exc:
                 db.session.rollback()
                 print(f'Meeting {meeting_id}: 生成会议文档失败（不影响入库）: {exc}')
@@ -698,6 +712,108 @@ def realtime_discard():
         realtime_api.discard(session_id)
     return jsonify({'code': 200, 'message': '已清理'})
 
+def _safe_time(value):
+    """人工提交的时间点：秒，非负，非法值当作没有。"""
+    try:
+        moment = float(value)
+    except (TypeError, ValueError):
+        return None
+    if moment != moment or moment < 0:  # NaN / 负数
+        return None
+    return round(moment, 2)
+
+
+def _clean_manual_decisions(raw):
+    """清洗人工编辑的会议决定列表。返回 (清洗后的列表, 错误信息或 None)。"""
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except Exception:
+            return None, 'decisions 必须是 JSON 数组'
+    if not isinstance(raw, list):
+        return None, 'decisions 必须是数组'
+    if len(raw) > 20:
+        return None, 'decisions 最多 20 条'
+    cleaned = []
+    for index, item in enumerate(raw, 1):
+        if isinstance(item, str):
+            item = {'text': item}
+        if not isinstance(item, dict):
+            return None, f'decisions 第 {index} 条格式不对'
+        text = ' '.join(str(item.get('text') or '').split())[:300]
+        if not text:
+            continue
+        entry = {
+            'text': text,
+            'speaker': str(item.get('speaker') or '').strip()[:50],
+            'time': _safe_time(item.get('time')),
+            'evidence': str(item.get('evidence') or '').strip()[:600],
+            'human_edited': True,
+        }
+        if item.get('source'):
+            entry['source'] = str(item.get('source'))[:20]
+        cleaned.append(entry)
+    return cleaned, None
+
+
+def _clean_manual_actions(raw):
+    """清洗人工编辑的行动要求列表。返回 (清洗后的列表, 错误信息或 None)。"""
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except Exception:
+            return None, 'action_items 必须是 JSON 数组'
+    if not isinstance(raw, list):
+        return None, 'action_items 必须是数组'
+    if len(raw) > 30:
+        return None, 'action_items 最多 30 条'
+    cleaned = []
+    for index, item in enumerate(raw, 1):
+        if isinstance(item, str):
+            item = {'task': item}
+        if not isinstance(item, dict):
+            return None, f'action_items 第 {index} 条格式不对'
+        task = ' '.join(str(item.get('task') or item.get('text') or '').split())[:300]
+        if not task:
+            continue
+        entry = {
+            'task': task,
+            'owner': str(item.get('owner') or '').strip()[:80],
+            'owner_source': str(item.get('owner_source') or '').strip()[:20],
+            'deadline': str(item.get('deadline') or '').strip()[:60],
+            'speaker': str(item.get('speaker') or '').strip()[:50],
+            'time': _safe_time(item.get('time')),
+            'evidence': str(item.get('evidence') or '').strip()[:600],
+            'human_edited': True,
+        }
+        if item.get('source'):
+            entry['source'] = str(item.get('source'))[:20]
+        cleaned.append(entry)
+    return cleaned, None
+
+
+def _clean_speaker_names(raw):
+    """清洗说话人改名映射：键必须是 SPEAKER_N，值去空白后最多 30 字，空值表示不改。"""
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except Exception:
+            return None, 'speaker_names 必须是 JSON 对象'
+    if not isinstance(raw, dict):
+        return None, 'speaker_names 必须是对象'
+    if len(raw) > 50:
+        return None, 'speaker_names 最多 50 项'
+    cleaned = {}
+    for key, value in raw.items():
+        key = str(key or '').strip()
+        if not re.fullmatch(r'SPEAKER_\d+', key):
+            return None, f'说话人编号不合法：{key}'
+        name = ' '.join(str(value or '').split())[:30]
+        if name:
+            cleaned[key] = name
+    return cleaned, None
+
+
 @app.route('/api/meetings/<int:meeting_id>', methods=['PUT'])
 def update_meeting(meeting_id):
     meeting = Meeting.query.get_or_404(meeting_id)
@@ -717,10 +833,40 @@ def update_meeting(meeting_id):
         if field in data:
             setattr(meeting, field, (data.get(field) or '').strip() or None)
 
+    # 人工编辑纪要要点（决定 / 要求 / 负责人）、说话人改名、纪要确认
+    minutes_changed = False
+    if 'decisions' in data:
+        cleaned, error = _clean_manual_decisions(data.get('decisions'))
+        if error:
+            return jsonify({'code': 400, 'message': error}), 400
+        meeting.decisions = json.dumps(cleaned, ensure_ascii=False)
+        minutes_changed = True
+    if 'action_items' in data:
+        cleaned, error = _clean_manual_actions(data.get('action_items'))
+        if error:
+            return jsonify({'code': 400, 'message': error}), 400
+        meeting.action_items = json.dumps(cleaned, ensure_ascii=False)
+        minutes_changed = True
+    if 'speaker_names' in data:
+        cleaned, error = _clean_speaker_names(data.get('speaker_names'))
+        if error:
+            return jsonify({'code': 400, 'message': error}), 400
+        meeting.speaker_names = json.dumps(cleaned, ensure_ascii=False) if cleaned else None
+        minutes_changed = True
+    if 'minutes_confirmed' in data:
+        if data.get('minutes_confirmed'):
+            meeting.minutes_confirmed_at = datetime.now()
+        else:
+            meeting.minutes_confirmed_at = None
+    elif minutes_changed:
+        # 改了要点或负责人，之前的人工确认就作废了，需要重新确认
+        meeting.minutes_confirmed_at = None
+
     db.session.commit()
 
     # 纪要里包含这些信息，改了就要刷新文档（文档生成很轻，几毫秒）
-    if any(field in data for field in ('location', 'host', 'recorder', 'title', 'summary')):
+    if (minutes_changed
+            or any(field in data for field in ('location', 'host', 'recorder', 'title', 'summary'))):
         try:
             from modules import minutes_writer
 
@@ -748,6 +894,25 @@ def update_meeting(meeting_id):
             print(f'[文档] 更新会议信息后刷新文档失败: {exc}')
 
     return jsonify({'code': 200, 'message': '更新成功', 'data': meeting.to_dict()})
+
+
+@app.route('/api/meetings/<int:meeting_id>/extract', methods=['POST'])
+def extract_meeting_items(meeting_id):
+    """用本地大模型重新抽取会议决定 / 要求 / 负责人（受约束，带原文时间点依据）。"""
+    meeting = Meeting.query.get_or_404(meeting_id)
+    if meeting.status != 'finished':
+        return jsonify({'code': 409, 'message': '会议尚未分析完成，暂不能抽取要点'}), 409
+    if meeting.minutes_confirmed_at is not None:
+        return jsonify({'code': 409, 'message': '纪要要点已人工确认；如需重新抽取，请先编辑并仅保存一次（取消确认）'}), 409
+    if Transcription.query.filter_by(meeting_id=meeting_id).first() is None:
+        return jsonify({'code': 400, 'message': '会议没有可用的转写内容'}), 400
+    scheduled = minutes_extractor.schedule_extraction(meeting_id, wait_for_refinement=False)
+    message = '已开始用 AI 重新抽取要点（约 2~4 分钟）' if scheduled else 'AI 正在抽取中，请稍候'
+    return jsonify({
+        'code': 200,
+        'message': message,
+        'data': {'meeting_id': meeting_id, 'extract_pending': True},
+    })
 
 @app.route('/api/meetings/<int:meeting_id>', methods=['DELETE'])
 def delete_meeting(meeting_id):
@@ -789,6 +954,9 @@ def reanalyze_meeting(meeting_id):
     meeting.status = 'processing'
     meeting.total_score = None
     meeting.score_level = None
+    # 重新分析后说话人编号可能变化，旧的名字映射/人工确认作废
+    meeting.speaker_names = None
+    meeting.minutes_confirmed_at = None
     db.session.commit()
 
     analysis_progress[meeting_id] = {'progress': 0, 'message': '已排入重新分析...'}

@@ -535,6 +535,42 @@
         </div>
     </div>
 
+    <div class="modal" id="minutes-editor-modal">
+        <div class="modal-content" style="max-width: 880px;">
+            <div class="modal-header">
+                <h3>📝 编辑纪要要点（决定 / 要求 / 负责人 / 说话人名）</h3>
+                <button class="modal-close" onclick="closeMinutesEditor()">×</button>
+            </div>
+            <div style="padding: 0 20px 20px;">
+                <div style="font-size:12px; color:#999; margin-bottom:12px;">
+                    这里的内容会直接写入会议纪要文档；「依据」是原文的时间点与发言片段，方便核对。保存后文档会自动刷新。
+                </div>
+                <div class="form-group">
+                    <label>说话人改名（可选，只在本场会议生效，转写全文 / 纪要 / 依据里都会显示新名字）</label>
+                    <div id="minutes-speakers" style="display:flex; flex-wrap:wrap; gap:12px;"></div>
+                </div>
+                <div class="form-group">
+                    <label>会议决定</label>
+                    <div id="minutes-decisions"></div>
+                    <button class="btn btn-secondary" style="padding:4px 12px; font-size:12px; margin-top:6px;"
+                            onclick="addMinutesDecisionRow()">＋ 添加决定</button>
+                </div>
+                <div class="form-group">
+                    <label>会议要求（事项 / 负责人 / 截止时间）</label>
+                    <div id="minutes-actions"></div>
+                    <button class="btn btn-secondary" style="padding:4px 12px; font-size:12px; margin-top:6px;"
+                            onclick="addMinutesActionRow()">＋ 添加要求</button>
+                </div>
+                <div id="minutes-editor-note" style="font-size:12px; color:#999; margin-top:10px;"></div>
+                <div style="margin-top:16px; display:flex; gap:10px; flex-wrap:wrap;">
+                    <button class="btn btn-primary" onclick="saveMinutesEditor(true)">保存并确认</button>
+                    <button class="btn btn-secondary" onclick="saveMinutesEditor(false)">仅保存（暂不确认）</button>
+                    <button class="btn btn-secondary" onclick="closeMinutesEditor()">取消</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <div class="modal" id="edit-kb-modal">
         <div class="modal-content">
             <div class="modal-header">
@@ -2007,6 +2043,320 @@
             }
         }
 
+        // ===== 纪要要点：展示 / 人工编辑 / 确认 / AI 重新抽取 =====
+        function minutesSpeakerName(speaker, speakerMap) {
+            const raw = String(speaker || '').trim();
+            if (!raw) return '';
+            const map = speakerMap || {};
+            if (map[raw]) return String(map[raw]);
+            const m = /^SPEAKER_(\d+)$/.exec(raw);
+            return m ? `发言人${Number(m[1]) + 1}` : raw;
+        }
+
+        function minutesEvidenceText(item, speakerMap) {
+            const evidence = (item && item.evidence ? String(item.evidence) : '').trim();
+            if (!evidence) return '';
+            const parts = [];
+            if (item.time !== undefined && item.time !== null && item.time !== '') parts.push(formatTime(item.time));
+            if (item.speaker) parts.push(minutesSpeakerName(item.speaker, speakerMap));
+            const head = parts.join(' · ');
+            return head ? `${head}「${evidence}」` : `「${evidence}」`;
+        }
+
+        function minutesItemsHtml(data) {
+            if (data.status !== 'finished') return '';
+            const speakerMap = data.speaker_names || {};
+            const decisions = Array.isArray(data.decisions) ? data.decisions : [];
+            const actions = Array.isArray(data.action_items) ? data.action_items : [];
+            const confirmed = !!data.minutes_confirmed_at;
+            const extractPending = !!data.extract_pending;
+            let flag = '';
+            if (confirmed) {
+                flag = '<span style="background:#f6ffed; color:#389e0d; border:1px solid #b7eb8f; border-radius:10px; padding:2px 10px; font-size:12px;">✔ 已人工确认</span>';
+            } else if (extractPending) {
+                flag = '<span style="background:#e6f4ff; color:#1677ff; border:1px solid #91caff; border-radius:10px; padding:2px 10px; font-size:12px;">⏳ AI 正在抽取决定 / 要求 / 负责人（约 2~4 分钟）…</span>';
+            } else {
+                flag = '<span style="background:#fff7e6; color:#d46b08; border:1px solid #ffd591; border-radius:10px; padding:2px 10px; font-size:12px;">AI 抽取，待人工确认</span>';
+            }
+
+            let itemsHtml = '';
+            if (decisions.length > 0) {
+                itemsHtml += '<div style="font-weight:600; margin:8px 0 4px;">会议决定</div><ol style="margin:0 0 8px 20px; padding:0;">';
+                itemsHtml += decisions.map(d => {
+                    if (typeof d === 'string' || d === null || typeof d !== 'object') {
+                        return `<li style="margin-bottom:6px;">${escapeHtml(String(d || ''))}</li>`;
+                    }
+                    const evidenceText = minutesEvidenceText(d, speakerMap);
+                    return `<li style="margin-bottom:6px;">${escapeHtml(d.text || '')}`
+                        + (evidenceText ? `<div style="font-size:12px; color:#999; margin-top:2px;">依据：${escapeHtml(evidenceText)}</div>` : '')
+                        + '</li>';
+                }).join('');
+                itemsHtml += '</ol>';
+            }
+            if (actions.length > 0) {
+                itemsHtml += '<div style="font-weight:600; margin:8px 0 4px;">会议要求</div><div style="overflow-x:auto;"><table class="table" style="margin:0;"><thead><tr><th>事项</th><th>负责人</th><th>截止时间</th><th>依据</th></tr></thead><tbody>';
+                itemsHtml += actions.map(a => {
+                    if (typeof a === 'string' || a === null || typeof a !== 'object') {
+                        return `<tr><td>${escapeHtml(String(a || ''))}</td><td>—</td><td>—</td><td>—</td></tr>`;
+                    }
+                    const owner = a.owner
+                        ? `${escapeHtml(a.owner)}${a.owner_source === 'speaker' ? '<span style="color:#999; font-size:12px;">（按发言归属）</span>' : ''}`
+                        : '<span style="color:#bbb;">待定</span>';
+                    const evidenceText = minutesEvidenceText(a, speakerMap);
+                    return `<tr><td>${escapeHtml(a.task || '')}</td><td>${owner}</td>`
+                        + `<td>${escapeHtml(a.deadline || '') || '—'}</td>`
+                        + `<td style="font-size:12px; color:#999;">${escapeHtml(evidenceText || '—')}</td></tr>`;
+                }).join('');
+                itemsHtml += '</tbody></table></div>';
+            }
+            if (!itemsHtml) {
+                itemsHtml = '<p style="color:#999; font-size:13px; margin:6px 0;">当前没有抽取到明确的会议决定或要求。可以点「AI 重新抽取」，也可以直接编辑补充。</p>';
+            } else if (!confirmed) {
+                itemsHtml += '<div style="font-size:12px; color:#999; margin-top:6px;">以上内容由 AI 从转写原文抽取并经规则校验（文字和数字必须能在原文找到、时间点对应原句）。确认后才会写入正式纪要并定稿，请点「编辑 / 确认」核对。</div>';
+            }
+            return `
+                <div style="margin-bottom:20px; border:1px solid #e6f0ff; background:#fafcff; border-radius:8px; padding:12px;">
+                    <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:6px;">
+                        <h4 style="margin:0;">📌 会议决定与要求</h4>
+                        ${flag}
+                        <span style="flex:1;"></span>
+                        <button class="btn btn-primary" style="padding:4px 12px; font-size:12px;" onclick="openMinutesEditor(${data.id})">✏️ 编辑 / 确认</button>
+                        ${confirmed ? '' : `<button class="btn btn-secondary" style="padding:4px 12px; font-size:12px;" onclick="requestExtractItems(${data.id}, this)" ${extractPending ? 'disabled' : ''}>🤖 AI 重新抽取</button>`}
+                    </div>
+                    ${itemsHtml}
+                </div>
+            `;
+        }
+
+        let minutesEditorMeetingId = null;
+        let minutesWatchTimer = null;
+
+        function closeMinutesEditor(refresh) {
+            document.getElementById('minutes-editor-modal').classList.remove('show');
+            minutesEditorMeetingId = null;
+            if (refresh !== false && typeof modalMeetingId === 'string' && modalMeetingId
+                    && document.getElementById('detail-modal').classList.contains('show')) {
+                viewMeeting(Number(modalMeetingId));
+            }
+        }
+
+        function addMinutesDecisionRow(item) {
+            const box = document.getElementById('minutes-decisions');
+            const row = document.createElement('div');
+            row.className = 'minutes-decision-row';
+            row.style.cssText = 'display:flex; gap:6px; margin-bottom:6px; align-items:flex-start; flex-wrap:wrap;';
+            const data = (item && typeof item === 'object') ? item : { text: item ? String(item) : '' };
+            row.dataset.time = (data.time !== undefined && data.time !== null && data.time !== '') ? String(data.time) : '';
+            row.dataset.speaker = data.speaker || '';
+            row.dataset.source = data.source || '';
+            const text = document.createElement('textarea');
+            text.className = 'md-text form-control';
+            text.rows = 2;
+            text.placeholder = '决定内容（例如：本周五前提交整改清单）';
+            text.style.cssText = 'flex:2; min-width:200px;';
+            text.value = data.text || '';
+            const evidence = document.createElement('input');
+            evidence.className = 'md-evidence form-control';
+            evidence.placeholder = '原文依据（可留空）';
+            evidence.style.cssText = 'flex:2; min-width:180px;';
+            evidence.value = data.evidence || '';
+            const remove = document.createElement('button');
+            remove.type = 'button';
+            remove.className = 'btn btn-secondary';
+            remove.style.cssText = 'padding:4px 10px; font-size:12px;';
+            remove.textContent = '删除';
+            remove.onclick = () => row.remove();
+            row.append(text, evidence, remove);
+            box.appendChild(row);
+        }
+
+        function addMinutesActionRow(item) {
+            const box = document.getElementById('minutes-actions');
+            const row = document.createElement('div');
+            row.className = 'minutes-action-row';
+            row.style.cssText = 'display:flex; gap:6px; margin-bottom:6px; align-items:flex-start; flex-wrap:wrap;';
+            const data = (item && typeof item === 'object') ? item : { task: item ? String(item) : '' };
+            row.dataset.time = (data.time !== undefined && data.time !== null && data.time !== '') ? String(data.time) : '';
+            row.dataset.speaker = data.speaker || '';
+            row.dataset.source = data.source || '';
+            row.dataset.ownerSource = data.owner_source || '';
+            const make = (cls, placeholder, value, css) => {
+                const input = document.createElement('input');
+                input.className = `${cls} form-control`;
+                input.placeholder = placeholder;
+                input.style.cssText = css;
+                input.value = value || '';
+                return input;
+            };
+            const remove = document.createElement('button');
+            remove.type = 'button';
+            remove.className = 'btn btn-secondary';
+            remove.style.cssText = 'padding:4px 10px; font-size:12px;';
+            remove.textContent = '删除';
+            remove.onclick = () => row.remove();
+            row.append(
+                make('ma-task', '要求事项', data.task || data.text || '', 'flex:2; min-width:180px;'),
+                make('ma-owner', '负责人（姓名 / 部门，待定留空）', data.owner || '', 'flex:1; min-width:110px;'),
+                make('ma-deadline', '截止时间（原文有才填）', data.deadline || '', 'flex:1; min-width:120px;'),
+                make('ma-evidence', '原文依据（可留空）', data.evidence || '', 'flex:2; min-width:170px;'),
+                remove
+            );
+            box.appendChild(row);
+        }
+
+        async function openMinutesEditor(meetingId) {
+            let data;
+            try {
+                const resp = await fetch(`${API_BASE}/meetings/${meetingId}`);
+                data = (await resp.json()).data || {};
+            } catch (e) {
+                alert('读取会议要点失败：' + (e.message || e));
+                return;
+            }
+            if (data.status !== 'finished') {
+                alert('会议尚未分析完成，暂不能编辑纪要要点');
+                return;
+            }
+            minutesEditorMeetingId = String(data.id || meetingId);
+            const speakerMap = data.speaker_names || {};
+            const speakersBox = document.getElementById('minutes-speakers');
+            speakersBox.innerHTML = '';
+            const seen = [];
+            (data.transcriptions || []).forEach(t => {
+                if (t.speaker && !seen.includes(t.speaker)) seen.push(t.speaker);
+            });
+            if (seen.length === 0) {
+                speakersBox.innerHTML = '<span style="color:#999; font-size:12px;">本场没有说话人标签</span>';
+            }
+            seen.forEach(sp => {
+                const wrap = document.createElement('div');
+                wrap.style.cssText = 'flex:1; min-width:220px; display:flex; align-items:center; gap:8px;';
+                const label = document.createElement('span');
+                label.className = 'speaker-tag';
+                label.textContent = `${minutesSpeakerName(sp, {})}（${sp}）`;
+                const input = document.createElement('input');
+                input.className = 'form-control';
+                input.dataset.speaker = sp;
+                input.placeholder = '改成真实姓名，可留空';
+                input.value = speakerMap[sp] || '';
+                input.style.cssText = 'flex:1;';
+                wrap.append(label, input);
+                speakersBox.appendChild(wrap);
+            });
+            const decisionsBox = document.getElementById('minutes-decisions');
+            decisionsBox.innerHTML = '';
+            (Array.isArray(data.decisions) ? data.decisions : []).forEach(d => addMinutesDecisionRow(d));
+            if (!decisionsBox.children.length) addMinutesDecisionRow();
+            const actionsBox = document.getElementById('minutes-actions');
+            actionsBox.innerHTML = '';
+            (Array.isArray(data.action_items) ? data.action_items : []).forEach(a => addMinutesActionRow(a));
+            if (!actionsBox.children.length) addMinutesActionRow();
+            document.getElementById('minutes-editor-note').textContent = data.minutes_confirmed_at
+                ? '当前纪要要点已人工确认。「仅保存」会取消确认状态；「保存并确认」保持已确认。'
+                : '「保存并确认」后 AI 不会再自动覆盖这些要点；「仅保存」表示还在修改、暂未确认。';
+            document.getElementById('minutes-editor-modal').classList.add('show');
+        }
+
+        function collectMinutesEditor() {
+            const decisions = [];
+            document.querySelectorAll('#minutes-decisions .minutes-decision-row').forEach(row => {
+                const text = row.querySelector('.md-text').value.trim();
+                if (!text) return;
+                const entry = { text, evidence: row.querySelector('.md-evidence').value.trim() };
+                if (row.dataset.time !== '') entry.time = Number(row.dataset.time);
+                if (row.dataset.speaker) entry.speaker = row.dataset.speaker;
+                if (row.dataset.source) entry.source = row.dataset.source;
+                decisions.push(entry);
+            });
+            const action_items = [];
+            document.querySelectorAll('#minutes-actions .minutes-action-row').forEach(row => {
+                const task = row.querySelector('.ma-task').value.trim();
+                if (!task) return;
+                const entry = {
+                    task,
+                    owner: row.querySelector('.ma-owner').value.trim(),
+                    deadline: row.querySelector('.ma-deadline').value.trim(),
+                    evidence: row.querySelector('.ma-evidence').value.trim(),
+                    owner_source: row.dataset.ownerSource || ''
+                };
+                if (row.dataset.time !== '') entry.time = Number(row.dataset.time);
+                if (row.dataset.speaker) entry.speaker = row.dataset.speaker;
+                if (row.dataset.source) entry.source = row.dataset.source;
+                action_items.push(entry);
+            });
+            const speaker_names = {};
+            document.querySelectorAll('#minutes-speakers input').forEach(input => {
+                const name = input.value.trim();
+                if (name) speaker_names[input.dataset.speaker] = name;
+            });
+            return { decisions, action_items, speaker_names };
+        }
+
+        async function saveMinutesEditor(confirmMinutes) {
+            const meetingId = minutesEditorMeetingId;
+            if (!meetingId) return;
+            const payload = Object.assign(collectMinutesEditor(), { minutes_confirmed: !!confirmMinutes });
+            try {
+                const resp = await fetch(`${API_BASE}/meetings/${meetingId}`, {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                const result = await resp.json().catch(() => ({}));
+                if (!resp.ok || result.code === 400) {
+                    throw new Error(result.message || `请求失败（${resp.status}）`);
+                }
+                alert(confirmMinutes ? '已保存并确认纪要要点，文档已刷新' : '已保存（未确认）');
+                closeMinutesEditor(false);
+                viewMeeting(Number(meetingId));
+                loadMeetingList();
+            } catch (e) {
+                alert('保存失败：' + (e.message || e));
+            }
+        }
+
+        async function requestExtractItems(id, button) {
+            if (!confirm('将用本地大模型重新抽取决定 / 要求 / 负责人；替换未被人工改过的条目，保留已人工改过的条目。确定继续吗？')) return;
+            if (button) { button.disabled = true; button.textContent = '已提交...'; }
+            try {
+                const resp = await fetch(`${API_BASE}/meetings/${id}/extract`, { method: 'POST' });
+                const result = await resp.json().catch(() => ({}));
+                if (!resp.ok) throw new Error(result.message || `请求失败（${resp.status}）`);
+                alert(result.message || '已开始抽取');
+                viewMeeting(Number(id));
+                watchMinutesExtraction(id);
+            } catch (e) {
+                alert('重新抽取失败：' + (e.message || e));
+                if (button) { button.disabled = false; button.textContent = '🤖 AI 重新抽取'; }
+            }
+        }
+
+        function watchMinutesExtraction(meetingId) {
+            const mid = String(meetingId);
+            if (minutesWatchTimer) clearInterval(minutesWatchTimer);
+            let tries = 0;
+            const timer = setInterval(async () => {
+                tries++;
+                const modalOpen = document.getElementById('detail-modal').classList.contains('show');
+                const editorOpen = document.getElementById('minutes-editor-modal').classList.contains('show');
+                if (tries > 80 || !modalOpen || modalMeetingId !== mid || editorOpen) {
+                    clearInterval(timer);
+                    if (minutesWatchTimer === timer) minutesWatchTimer = null;
+                    return;
+                }
+                try {
+                    const resp = await fetch(`${API_BASE}/meetings/${meetingId}`);
+                    if (!resp.ok) return;
+                    const data = (await resp.json()).data || {};
+                    if (data.extract_pending) return;
+                    clearInterval(timer);
+                    if (minutesWatchTimer === timer) minutesWatchTimer = null;
+                    viewMeeting(Number(meetingId));
+                } catch (e) { /* 忽略单次失败，下次再试 */ }
+            }, 6000);
+            minutesWatchTimer = timer;
+        }
+
         async function viewMeeting(id) {
             const response = await fetch(`${API_BASE}/meetings/${id}`);
             const result = await response.json();
@@ -2062,6 +2412,10 @@
                 `;
             }
 
+            // 会议决定 / 要求 / 负责人（AI 受约束抽取 + 人工编辑确认）
+            const speakerMap = data.speaker_names || {};
+            const minutesHtml = minutesItemsHtml(data);
+
             document.getElementById('modal-body').innerHTML = `
                 <div style="margin-bottom:20px;">
                     <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:10px;">
@@ -2089,10 +2443,11 @@
                     </p>
                 </div>
                 ${overviewHtml}
+                ${minutesHtml}
                 <div style="margin-bottom:20px;">
                     <h4>转写内容</h4>
                     ${data.transcriptions.map(t => `
-                        <p><span class="speaker-tag">${escapeHtml(t.speaker)}</span> ${escapeHtml(t.text)}</p>
+                        <p><span class="speaker-tag">${escapeHtml(minutesSpeakerName(t.speaker, speakerMap))}</span> ${escapeHtml(t.text)}</p>
                     `).join('')}
                 </div>
                 ${data.compliance_report ? `
@@ -2115,6 +2470,9 @@
             // 历史会议打开时如果梗概还在后台生成，启动轮询，完成后把占位替换为正式梗概
             if (summaryPending) {
                 watchSummaryRefinement(mid);
+            }
+            if (data.status === 'finished' && data.extract_pending) {
+                watchMinutesExtraction(mid);
             }
         }
 

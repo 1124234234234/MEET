@@ -429,6 +429,41 @@ python reanalyze_minutes.py --dry-run         # 先看会变多少，不写库
 
 `--fix-summaries` 只在旧摘要的数字/单位与转写不一致时，用同一份结构化结果重建抽取式摘要。
 
+### 纪要要点的 AI 受约束抽取 + 人工编辑/确认 + 说话人改名
+
+规则版抽取（上面的 `extract_meeting_insights`）要求关键词命中，从句开头的
+「第一，…… 第二，…… 第三，……」以及口语化承诺容易漏。新增可选链路
+`modules/minutes_extractor.py`：
+
+- **分块编号后交给本地 Qwen**：把分句按 `[行号] [分:秒] 说话人: 内容` 编号，
+  每块最多 1200 字、最多 4 块（`MAX_LINES_CHARS` / `MAX_CHUNKS`）让 Qwen 只输出
+  `{"decisions":[{"text","source"}],"actions":[{"task","owner","deadline","source"}]}`；
+- **模型给的东西不直接信**：程序逐条做校验 —— 引用的 `source` 行号必须对得上
+  原文（对不上时在全部句子里找最贴合的一行），内容与原文的字覆盖率要够、
+  数字/时间/中文数量说法（如「两周」「下周五」）必须原样出现在依据里，
+  疑问句（有没有/是否/能不能…）不算决定或要求；负责人只接受原文里明确写出的人名
+  或该句发言人本人（我/我们/我方 → `SPEAKER_xx`），截止时间只接受原文里说出的
+  时间；校验不过的条目直接丢弃（宁可漏、不误记）；
+- **只增不改**：与既有决定/要求按字面相似度去重后合并，原有规则版条目保留，
+  只补缺失的 `speaker/time/evidence/owner/deadline` 字段；上限 8 条决定 / 10 条要求；
+- **后台执行**：`POST /api/meetings/<id>/extract` 立即返回，后台线程跑完写库并刷新
+  会议纪要 / 会议记录概要与正文；CPU 上约 2~4 分钟（分钟级会议）；
+- **人工兜底**：详情弹窗可直接新增/修改/删除决定与要求（负责人、截止时间自由填，
+  改过的条目带 `human_edited`，之后的 AI 抽取不再覆盖这一类）、给 `SPEAKER_xx`
+  改名（纪要里的名字和 `负责人` 同步替换，如「王经理（SPEAKER_01）」），
+  改完点「确认纪要」置 `minutes_confirmed_at`，确认后 AI 抽取自动跳过；
+  再编辑一次会取消确认（需重新确认）；重新分析会议会清空说话人改名与确认状态
+  （决定/要求按新转写重新抽取）；
+- **数据字段**：`Meeting.speaker_names`（`{"SPEAKER_01":"王经理"}`）与
+  `Meeting.minutes_confirmed_at`；`GET /api/meetings/<id>` 另返回
+  `extract_pending`（是否正在抽取）、`speaker_names`、`minutes_confirmed_at`；
+  `PUT /api/meetings/<id>` 新增可传 `decisions`、`action_items`、`speaker_names`、
+  `minutes_confirmed`；
+- **实测（会议 104，274 秒，2 个分块）**：Qwen2.5-1.5B 单次抽取约 210 秒；
+  一次跑出 3 条带原文时间点和说话人的要求（如「三个新增需求并行开发 · 2周内」），
+  同一份转写多次跑召回有波动（规则版不丢，AI 只做补充）；因此界面始终保留
+  手工编辑入口，AI 结果不是唯一来源。
+
 ### 摘要生成的两道防线
 
 1. **幻觉检测**：`_is_hallucinated()` 先查新闻式模板词（「报道 / 记者 / 证监会 / 《》」），
@@ -465,7 +500,7 @@ python reanalyze_minutes.py --dry-run         # 先看会变多少，不写库
 ## 八、测试
 
 ```bash
-python tests/run_all_tests.py                  # 全部测试（18 个文件，约 15 分钟）
+python tests/run_all_tests.py                  # 全部测试（19 个文件，约 15 分钟）
 python tests/run_all_tests.py --with-text-models  # 连大模型摘要一起测（更吃内存）
 python tests/run_all_tests.py --quick          # 只跑语音链路与实时转写
 python tests/test_minutes_quality.py           # 纪要结构/待办/决议/数字校验（不加载模型）
@@ -475,6 +510,7 @@ python tests/test_topic_drift.py               # 合规“偏离主题”语义�
 python tests/test_score_stability.py           # 合规评分稳定性（偏差不扣分、取整同分；不加载模型）
 python tests/test_realtime_segmentation.py     # 实时转写分段/时延参数（不加载模型）
 python tests/test_realtime_streaming.py        # 上传解耦/识别中预览/实时语义合规（不加载大模型）
+python tests/test_minutes_extraction.py        # 纪要要点受约束抽取/人工编辑/确认/改名（不加载大模型）
 python tests/test_summary_refinement.py        # 实时会议后台摘要优化（不加载模型）
 python tests/test_long_audio_stability.py      # 录音落盘/增量说话人/会话清理/中断恢复
 python tests/test_voice_pipeline.py            # 语音链路量化评测（含 CER / 混淆率）
@@ -523,6 +559,8 @@ python tests/make_ground_truth_audio.py        # 重新生成带标注的测试�
 | POST | `/api/meetings` | 上传音频，异步分析（返回 meeting_id） |
 | GET | `/api/meetings` | 会议列表，支持分页 / 状态 / 分数区间 / 日期区间筛选 |
 | GET | `/api/meetings/<id>` | 会议详情（转写、摘要、待办、决议、合规报告） |
+| PUT | `/api/meetings/<id>` | 更新会议信息；可改 `decisions` / `action_items` / `speaker_names` / `minutes_confirmed` |
+| POST | `/api/meetings/<id>/extract` | 用 Qwen 重新抽取决定 / 要求 / 负责人（后台执行，约 2~4 分钟） |
 | GET | `/api/meetings/<id>/progress` | 分析进度 |
 | GET | `/api/meetings/<id>/participants` | 参会人数与发言分布 |
 | POST | `/api/meetings/test-analyze` | 文本合规自测（调试知识库配置） |
