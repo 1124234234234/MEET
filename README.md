@@ -18,7 +18,7 @@
 | 1. 音频预处理 | 谱减降噪、80–7000Hz 带通、MMSE 语音增强、响度归一化 | `modules/audio_preprocessor.py` |
 | 2. 语音分段 | FunASR fsmn-VAD 细粒度分段，输出精确语音区间 | `modules/asr_engine.py` |
 | 3. 语音识别 | paraformer-large 识别 + ct-punc 标点恢复，支持热词增强 | `modules/asr_engine.py` |
-| 4. 说话人分离 | 声纹倒谱嵌入 + 余弦距离凝聚聚类，自动估计人数 | `modules/speaker_diarization.py` |
+| 4. 说话人分离 | CAM++ 声纹嵌入 + 余弦距离凝聚聚类，自动估计人数（长音频自适应窗口预算） | `modules/speaker_diarization.py` |
 | 5. 文本分析 | 关键词、主题、摘要、情绪、待办事项、决议结论 | `modules/text_analyzer.py` |
 | 6. 合规比对 | 语义相似度 + 必传要点覆盖 + 风险识别 → 0-100 评分 | `modules/compliance_checker.py` |
 | 7. 报告与归档 | 生成报告、会议记录与合规报告入库 | `modules/report_generator.py`、`modules/meeting_store.py` |
@@ -500,7 +500,7 @@ python reanalyze_minutes.py --dry-run         # 先看会变多少，不写库
 ## 八、测试
 
 ```bash
-python tests/run_all_tests.py                  # 全部测试（19 个文件，约 15 分钟）
+python tests/run_all_tests.py                  # 全部测试（20 个文件，约 15 分钟）
 python tests/run_all_tests.py --with-text-models  # 连大模型摘要一起测（更吃内存）
 python tests/run_all_tests.py --quick          # 只跑语音链路与实时转写
 python tests/test_minutes_quality.py           # 纪要结构/待办/决议/数字校验（不加载模型）
@@ -513,6 +513,7 @@ python tests/test_realtime_streaming.py        # 上传解耦/识别中预览/�
 python tests/test_minutes_extraction.py        # 纪要要点受约束抽取/人工编辑/确认/改名（不加载大模型）
 python tests/test_summary_refinement.py        # 实时会议后台摘要优化（不加载模型）
 python tests/test_long_audio_stability.py      # 录音落盘/增量说话人/会话清理/中断恢复
+python tests/test_diarization_scaling.py       # 长音频窗口预算/流式嵌入/超时取消/年份数字校验（不加载模型）
 python tests/test_voice_pipeline.py            # 语音链路量化评测（含 CER / 混淆率）
 python tests/test_voice_pipeline.py --quick     # 跳过需要加载模型的重型用例
 python tests/test_realtime_accuracy.py         # 实时链路 CER（按浏览器分块回放音频）
@@ -576,6 +577,10 @@ python tests/make_ground_truth_audio.py        # 重新生成带标注的测试�
 
 ## 十、说明
 
+- **摘要数字校验**：摘要里中文数字写法与阿拉伯数字等价比较，如原文「二零二三年」
+  与摘要「2023年」视为一致（避免 Qwen 正规化写法被误判为编造数字而让 58 分钟会议
+  摘要整场退回抽取式）；真正不一致的数字（原文 7 天、摘要 7 周）仍会被拦下并降级。
+  备选 mT5 摘要分支的 `_mt5_model` 变量此前写在注释里导致 NameError，已修正。
 - **说话人分离**：默认用本地 **CAM++ 中文声纹模型（192 维嵌入）** + 凝聚聚类 +
   轮廓系数定人数；模型缺失时自动退回 MFCC 特征（`SPEAKER_EMBED_MODEL=mfcc` 可
   强制，`auto` 为默认）。聚类后做“簇质心重指派”精修并把边界碎片并回最近簇；
@@ -594,6 +599,22 @@ python tests/make_ground_truth_audio.py        # 重新生成带标注的测试�
   - 服务启动时 `startup_recovery.recover_interrupted_meetings` 把上次遗留的
     `processing` 会议标成 `failed` 并写明中断原因，页面历史列表/详情提供
     「重新分析」按钮（`POST /api/meetings/<id>/reanalyze`）。
+  - 长音频的整场说话人分离有窗口预算：窗口数超过 `SPEAKER_EMBED_MAX_WINDOWS`
+    （默认 1200，环境变量可调）时自动加大窗口步长（0.5s 起，按候选步长逐档放大），
+    同一人相邻窗口按步长自适应合并；CAM++ 嵌入改为逐批从音频切片，不再一次性把
+    全部窗口复制成 float32（旧实现 4857 窗口约 466MB）。实测 58 分钟会议：旧实现
+    嵌入 + 聚类 297.7s、超时 180s 被跳过且线程仍在后台跑（峰值内存 5.4GB）；新实现
+    1201 窗口，嵌入 56.8s、总计 57.5s，进程峰值内存约 1.1GB。步长放大后说话人
+    边界会变粗（58 分钟约 546 段），属于长音频可用性与精度的折中。服务内重跑同一
+    会议：ASR 188.0s + 分离 69.5s + 其余 ≈ **314.6s**（旧 400.8s 且分离被跳过），
+    输出 6 人/546 段；Qwen 摘要在后台约 2.6 分钟后成功刷新（260 字）。
+    并发：两场上传同时跑都成功（19.9s / 21.4s，单跑 12.7s / 14.2s），内存不叠加
+    （4.61GB vs 4.59GB）；当前未加并发上限，只验证了 2 路。
+    Qwen 摘要输入是 1300 字的全文覆盖摘要（452 句抽 34 句），58 分钟会议只覆盖到
+    约前 11 分钟；摘要中的数字虽都在原文出现，仍可能把原文不同位置的年份与季度
+    拼在一起（实测出现「2023年第一季度」），长会议摘要需人工核对。
+  - `speaker_diarization_simple` 超时后会通过 `cancel_event` 通知工作线程，线程在
+    下一个检查点（VAD 后、嵌入后、选人数后）尽快退出，不再变成孤儿线程继续占 CPU。
 - **实时转写停止后的分析 / 上传分析**：两种入口都先返回完整分析结果（重转写 +
   CAM++ 说话人分离 + 合规检查，实测约 20~30 秒；上传 70 秒录音实测 12.6 秒），
   其中摘要是抽取式快速版；大模型摘要（CPU 约 1~2 分钟）与纪要改写随后在后台

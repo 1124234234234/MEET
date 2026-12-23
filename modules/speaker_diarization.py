@@ -32,6 +32,15 @@ WINDOW_SECONDS = 1.5
 HOP_SECONDS = 0.5
 MIN_WINDOW_SECONDS = 0.5
 
+# 长音频嵌入预算：窗口数越多，CAM++ 嵌入越久（本机实测约 17 窗/秒），
+# 凝聚聚类/轮廓系数还要两两比较（O(N²) 时间与内存）。
+# 实测 58 分钟真实会议在 0.5s 步长下产生 4857 个窗口：嵌入 290s、内存峰值
+# 5.4GB，超过 180s 超时被跳过，整场说话人只剩一个标签。
+# 这里设一个窗口数上限：超过时按固定候选值加大窗口步长（窗口长度不变），
+# 把嵌入量压到预算内；短音频（小于预算）完全沿用原来的 0.5s 步长，不受影响。
+MAX_EMBED_WINDOWS = 1200
+HOP_SECONDS_CHOICES = (0.5, 0.75, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0)
+
 # 自动估计说话人数量时的上限（普通会议不超过 6 人）
 MAX_SPEAKERS = 6
 
@@ -98,12 +107,14 @@ def _window_embedding(feature_matrix, start_frame, end_frame):
     return np.concatenate([mean, std])
 
 
-def _build_windows(regions):
+def _build_windows(regions, hop=None):
     """
     在语音区间内切分成重叠窗口，返回 [(start_sec, end_sec), ...]。
 
     只统计落在语音区间内的窗口，避免静音片段污染聚类。
+    hop 为滑动步长（秒），缺省用 HOP_SECONDS；长音频可传更大的值控制窗口数。
     """
+    hop = hop or HOP_SECONDS
     windows = []
     for region_start, region_end in regions:
         duration = region_end - region_start
@@ -121,8 +132,35 @@ def _build_windows(regions):
             windows.append((round(pos, 3), round(end, 3)))
             if end >= region_end:
                 break
-            pos += HOP_SECONDS
+            pos += hop
     return windows
+
+
+def _count_windows(regions, hop):
+    """只数窗口个数（与 _build_windows 相同的切分规则），用于挑选步长。"""
+    total = 0
+    for region_start, region_end in regions:
+        duration = region_end - region_start
+        if duration <= WINDOW_SECONDS:
+            total += 1
+            continue
+        pos = region_start
+        while pos + MIN_WINDOW_SECONDS <= region_end:
+            total += 1
+            end = min(pos + WINDOW_SECONDS, region_end)
+            if end >= region_end:
+                break
+            pos += hop
+    return total
+
+
+def _choose_hop(regions, max_windows=MAX_EMBED_WINDOWS):
+    """挑最小的候选步长，使窗口数不超过预算；都超时用最大步长。"""
+    if max_windows and max_windows > 0:
+        for hop in HOP_SECONDS_CHOICES:
+            if _count_windows(regions, hop) <= max_windows:
+                return hop
+    return HOP_SECONDS_CHOICES[-1]
 
 
 def _speaker_model_embeddings(y, sr, windows, batch_size=32, min_windows=3):
@@ -139,13 +177,10 @@ def _speaker_model_embeddings(y, sr, windows, batch_size=32, min_windows=3):
     except Exception:
         return None
 
-    chunks = []
     valid_windows = []
     for start, end in windows:
-        chunk = y[int(start * sr):int(end * sr)]
-        if len(chunk) < int(0.3 * sr):
+        if int(end * sr) - int(start * sr) < int(0.3 * sr):
             continue
-        chunks.append(chunk.astype(np.float32))
         valid_windows.append((start, end))
     if len(valid_windows) < max(1, int(min_windows)):
         return None
@@ -153,10 +188,14 @@ def _speaker_model_embeddings(y, sr, windows, batch_size=32, min_windows=3):
     embeddings = []
     kept_windows = []
     try:
-        for offset in range(0, len(chunks), batch_size):
-            batch = chunks[offset:offset + batch_size]
+        # 逐批从整段音频切片：不再提前把全部窗口复制成 float32 列表留在内存里
+        # （4857 个 1.5s 窗口约 466MB，长音频下这是内存峰值的一部分来源）。
+        for offset in range(0, len(valid_windows), batch_size):
+            batch_windows = valid_windows[offset:offset + batch_size]
+            batch = [y[int(start * sr):int(end * sr)].astype(np.float32)
+                     for start, end in batch_windows]
             results = model.generate(input=batch)
-            for (start, end), item in zip(valid_windows[offset:offset + batch_size], results):
+            for (start, end), item in zip(batch_windows, results):
                 raw = item.get('spk_embedding') if isinstance(item, dict) else None
                 if raw is None:
                     continue
@@ -193,7 +232,17 @@ def extract_embeddings(y, sr, regions=None, use_model=True, min_model_windows=3)
     if not regions:
         return [], np.zeros((0, 0), dtype=np.float32)
 
-    windows = _build_windows(regions)
+    # 长音频自适应步长：窗口数超过预算就加大步长（窗口长度 1.5s 不变），
+    # 避免嵌入/聚类耗时与内存随会议时长线性甚至平方增长。
+    try:
+        from config import Config
+        max_windows = int(getattr(Config, 'SPEAKER_EMBED_MAX_WINDOWS', MAX_EMBED_WINDOWS) or 0)
+    except Exception:
+        max_windows = MAX_EMBED_WINDOWS
+    hop = _choose_hop(regions, max_windows)
+    windows = _build_windows(regions, hop=hop)
+    if hop > HOP_SECONDS:
+        print(f'  [说话人分离] 长音频窗口自适应：步长 {hop}s，窗口 {len(windows)} 个（上限 {max_windows}）')
 
     if use_model and os.environ.get('SPEAKER_EMBED_MODEL', 'auto').lower() not in ('mfcc', 'off', '0'):
         model_result = _speaker_model_embeddings(y, sr, windows, min_windows=min_model_windows)
@@ -456,12 +505,25 @@ def _smooth_labels(labels, size=3):
     return median_filter(np.asarray(labels, dtype=int), size=size, mode='nearest')
 
 
-def _windows_to_turns(windows, labels):
-    """把窗口标签合并为说话人时间段。"""
+def _windows_to_turns(windows, labels, merge_gap=None):
+    """把窗口标签合并为说话人时间段。
+
+    默认合并间隔 0.6s 只适合 0.5s 步长；长音频加大步长后，相邻窗口之间的
+    间隔 = 步长 - 窗口长度，固定 0.6s 会把同一个人的连续窗口切成碎片。
+    因此缺省按相邻窗口起点间隔的中位数自适应合并间隔。
+    """
+    if merge_gap is None:
+        merge_gap = 0.6
+        if len(windows) >= 4:
+            starts = np.asarray([w[0] for w in windows], dtype=np.float64)
+            diffs = np.diff(starts)
+            close = diffs[(diffs > 0.05) & (diffs <= 20.0)]
+            if len(close) >= 3:
+                merge_gap = max(0.6, float(np.median(close)) - WINDOW_SECONDS + 0.35)
     turns = []
     for (start, end), label in zip(windows, labels):
         label = int(label)
-        if turns and turns[-1]['label'] == label and start - turns[-1]['end'] <= 0.6:
+        if turns and turns[-1]['label'] == label and start - turns[-1]['end'] <= merge_gap:
             turns[-1]['end'] = end
         else:
             turns.append({'label': label, 'start': start, 'end': end})
@@ -679,7 +741,7 @@ def _split_by_pitch(y, windows, sr):
 
 
 def diarize(audio_path=None, num_speakers=None, regions=None, audio=None, sr=DEFAULT_SR,
-            use_model=True):
+            use_model=True, cancel_event=None):
     """
     执行说话人分离。
 
@@ -692,6 +754,9 @@ def diarize(audio_path=None, num_speakers=None, regions=None, audio=None, sr=DEF
     import time
 
     t0 = time.time()
+
+    def _cancelled():
+        return cancel_event is not None and cancel_event.is_set()
 
     if audio is not None:
         y = np.asarray(audio, dtype=np.float32)
@@ -708,16 +773,22 @@ def diarize(audio_path=None, num_speakers=None, regions=None, audio=None, sr=DEF
 
     if len(y) < DEFAULT_SR * 0.5:
         return []
+    if _cancelled():
+        return []
 
     if regions is None:
         regions = detect_speech_regions(y, sr=DEFAULT_SR)
     print(f'  [说话人分离] 语音片段 {len(regions)} 段，用时 {time.time()-t0:.1f}s')
+    if _cancelled():
+        return []
 
     windows, embeddings = extract_embeddings(y, DEFAULT_SR, regions=regions,
                                               use_model=use_model)
     if len(windows) == 0:
         return []
     print(f'  [说话人分离] 嵌入向量 {embeddings.shape}，用时 {time.time()-t0:.1f}s')
+    if _cancelled():
+        return []
 
     max_speakers = MAX_SPEAKERS
     try:
@@ -729,6 +800,8 @@ def diarize(audio_path=None, num_speakers=None, regions=None, audio=None, sr=DEF
         embeddings, max_speakers=max_speakers, num_speakers=num_speakers
     )
     print(f'  [说话人分离] 估计说话人数 {n_speakers}（{diagnostics}）')
+    if _cancelled():
+        return []
 
     if n_speakers <= 1:
         labels = np.zeros(len(windows), dtype=int)
@@ -812,11 +885,13 @@ def speaker_diarization_simple(audio_path=None, num_speakers=None, timeout=180,
     audio 非空时直接用内存里的音频（实时转写增量刷新用），不再读文件。
     """
     container = []
+    cancel = threading.Event()
 
     def _run():
         try:
             container.append(diarize(audio_path, num_speakers=num_speakers,
-                                     audio=audio, sr=sr, use_model=use_model))
+                                     audio=audio, sr=sr, use_model=use_model,
+                                     cancel_event=cancel))
         except Exception as exc:
             print(f'[说话人分离] 失败: {exc}')
             container.append([])
@@ -829,6 +904,8 @@ def speaker_diarization_simple(audio_path=None, num_speakers=None, timeout=180,
     if container:
         return container[0]
 
+    # 超时后通知工作线程在下一个检查点尽快退出，避免它在后台继续占 CPU/内存。
+    cancel.set()
     print(f'[说话人分离] 超时（{timeout}s），跳过')
     return []
 

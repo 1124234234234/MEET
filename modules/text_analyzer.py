@@ -202,7 +202,8 @@ def _qwen_summarize(text, max_length=300, facts=None):
         return None
 
 
-# ========== mT5摘要大模型（备选） ==========_mt5_model = None
+# ========== mT5摘要大模型（备选） ==========
+_mt5_model = None
 _mt5_tokenizer = None
 
 def get_mt5_model():
@@ -340,6 +341,15 @@ _CN_NUM_CHARS = '零〇一二两三四五六七八九十百千点'
 def _cn_number(token):
     """中文数字 → 阿拉伯数字（「六十五」→ 65，「九十二点三」→ 92.3）。"""
     integer, _, decimal = (token or '').partition('点')
+    # 逐位读数字（年份、编号，如「二零二三」→ 2023、「一二三」→ 123）：
+    # 不含十百千单位且不止一位时，每一位都是数码而不是数位权。
+    # 旧实现按「数位权」累加，把「二零二三」算成了 3，导致 Qwen 摘要里
+    # 正确的「2023年」被数字一致性校验误判为原文没有 → 摘要被降级。
+    if len(integer) >= 2 and all(c in _CN_DIGITS for c in integer):
+        digits = ''.join(str(_CN_DIGITS[c]) for c in integer)
+        if decimal:
+            digits += '.' + ''.join(str(_CN_DIGITS[c]) for c in decimal if c in _CN_DIGITS)
+        return digits
     section = 0
     number = 0
     for char in integer:
@@ -1351,7 +1361,14 @@ def _audit_number_tokens(text):
             unit = '日'
         elif unit == '星期':
             unit = '周'
-        number = f'{value:.10g}'
+        if unit == '年' and value.is_integer():
+            # 两位数年份补全为四位数：「二三年」（口语里指 2023）与「2023年」等价
+            year = int(value)
+            if 10 <= year < 100:
+                year = 2000 + year if year < 70 else 1900 + year
+            number = str(year)
+        else:
+            number = f'{value:.10g}'
         tokens.append(f'{number}{unit}')
     return tokens
 
