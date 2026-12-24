@@ -856,7 +856,7 @@ bge-small-zh-v1.5 句向量余弦相似度；与关键词命中（权重 10 分�
       迁移 v7 按类别回填全部历史数据；/api/risks?advisory=1 只返回偏离主题，
       advisory=0 只返回参与扣分的风险。
     - 问题 2：库里混有测试会议（115 真实长会议实测-长江电力、116~121 并发实测-*）。
-      新增 cleanup_test_meetings.py（默认预览匹配「并发实测」「真实长会议实测」标题，
+      新增 cleanup_test_meetings.py（默认预览匹配「并发实测」标题；「真实长会议实测」默认保留，
       --apply / --ids / --pattern），复用 data_retention 的删除逻辑并受 records/uploads 根目录约束。
       已备份 7 场测试会议文件到 backup/test_meetings_20261224/ 后执行清理：
       removed 7、files_deleted 26、errors []；清理后正式会议 99 场、测试标题 0、孤儿表行 0。
@@ -870,3 +870,8 @@ bge-small-zh-v1.5 句向量余弦相似度；与关键词命中（权重 10 分�
       前端控件静态检查）；`test_database_backend.py` 97/97；回归 `test_data_retention.py` 10/10、
       `test_periodic_report.py` 12/12；py_compile、node --check 通过；
       `tests/run_all_tests.py` 计划加入该文件（共 25 个测试文件）；文档五处同步。
+    - 后续（用户要求保留长会议给老师演示）：从清理前备份只恢复 115（真实长会议实测-长江电力业绩说明会，
+      58 分钟）：meeting 1、transcription 452、compliance_report 1、meeting_speaker 6、
+      structured_item 12、compliance_risk 31，纪要 3 份文档与原始 m4a/预处理 wav 一并恢复；
+      恢复后会议 100 场，115 可在列表搜索“长江电力”打开，评分 53.0、说话人 6 人、转写 452 句；
+      默认清理模式收紧为 ('并发实测',)，长会议不会被默认清理脚本再次删掉。

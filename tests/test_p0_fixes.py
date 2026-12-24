@@ -335,6 +335,13 @@ def test_frontend_controls():
            and 'function goMeetingPage(' in html and 'function loadMeetingFilterOptions()' in html)
     record('切换部门/会议室选项加载接口', '/departments?page_size=100' in html
            and '/rooms?page_size=100' in html)
+    try:
+        from cleanup_test_meetings import DEFAULT_PATTERNS
+    except Exception as exc:                              # pragma: no cover
+        DEFAULT_PATTERNS = None
+        record('导入清理脚本默认模式', False, str(exc))
+    record('默认清理模式只含「并发实测」，真实长会议实测类默认保留',
+           tuple(DEFAULT_PATTERNS or ()) == ('并发实测',), str(DEFAULT_PATTERNS))
 
 
 def main():

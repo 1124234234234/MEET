@@ -688,8 +688,8 @@ python tests/make_ground_truth_audio.py        # 重新生成带标注的测试�
   合规报告记录，以及 `records/` 纪要目录、`uploads/` 原始与预处理音频；支持
   `--dry-run`（只统计）和 `--list`（列出过期会议）。只删除 records 与 uploads 目录内
   的路径，其它路径会被跳过并记录，避免误删。
-- **测试会议清理**：`python cleanup_test_meetings.py` 预览列出标题含「并发实测」「真实长会议实测」
-  的测试会议，`--apply` 才删除（同样只删 records/uploads 内路径）；`--ids` 按会议 ID、
+- **测试会议清理**：`python cleanup_test_meetings.py` 预览列出标题含「并发实测」的测试会议
+  （「真实长会议实测」类默认保留，如 58 分钟长会议 115），`--apply` 才删除（同样只删 records/uploads 内路径）；`--ids` 按会议 ID、
   `--pattern` 按自定义标题片段清理，详见「P0 修复」小节。
 - **周期报表**：合规报告页提供「生成日报/周报/月报」按钮，按天/周/月汇总会议场次、
   平均合规评分、风险内容与遗漏要点数量、发言人数（音频侧只能统计发言人数，
@@ -745,9 +745,10 @@ python tests/make_ground_truth_audio.py        # 重新生成带标注的测试�
   （仅提示、不扣分）；「表述不当」「风险词汇表」类固定为 0，参与扣分。
   `GET /api/risks` 的 `advisory=1/0` 筛选按此口径返回结果，与评分规则一致。
   旧数据由迁移 v7（`fix_risk_advisory`）按类别自动回填，重复执行不会产生变化。
-- **测试会议清理脚本**：`python cleanup_test_meetings.py` 默认预览匹配「并发实测」「真实长会议实测」
-  两类测试标题的会议；加 `--apply` 才执行删除（库内会议/转写/报告/风险 + records 纪要目录 +
-  uploads 原始与预处理音频，只删 records/uploads 内路径）。也支持 `--ids 115,116` 按 ID 清理、
+- **测试会议清理脚本**：`python cleanup_test_meetings.py` 默认预览匹配标题含「并发实测」的测试会议
+  （「真实长会议实测」类默认保留，如 58 分钟长会议 115，给老师演示用）；加 `--apply` 才执行删除
+  （库内会议/转写/报告/风险 + records 纪要目录 + uploads 原始与预处理音频，只删 records/uploads 内路径）。
+  也支持 `--ids 116,117` 按 ID 清理、`--pattern 真实长会议实测 --apply` 显式清理该标题类会议、
   `--pattern 自定义标题片段`（可重复）。生产库已按此清理 7 场测试会议（115~121），清理前文件
   留底在 `backup/test_meetings_20261224/`，清理后正式会议 99 场。
 - **历史会议列表分页与筛选**：前端不再固定拉取 100 条，改为分页（默认每页 20，可选 10/20/50，

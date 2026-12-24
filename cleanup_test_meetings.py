@@ -10,7 +10,8 @@
 
 说明：
     - 默认 dry-run（只列出匹配到的会议），必须加 --apply 才会删除；
-    - 内置标题关键字：并发实测、真实长会议实测（标题包含即匹配）；
+    - 内置标题关键字：只含「并发实测」（标题包含即匹配）；「真实长会议实测」类
+      （如给老师演示的 58 分钟长会议）默认保留，需要清理时显式 --pattern / --ids 指定；
     - 显式传 --pattern / --ids 后以内置模式不再生效（两者同时传则取并集）；
     - 删除范围与本系统的“数据保存周期”一致：会议/转写/合规报告/说话人/要点/
       风险/任务流水记录，纪要目录（records/）、原始与预处理音频（uploads/）。
@@ -23,7 +24,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, BASE_DIR)
 os.chdir(BASE_DIR)
 
-DEFAULT_PATTERNS = ('并发实测', '真实长会议实测')
+DEFAULT_PATTERNS = ('并发实测',)
 
 
 def main():

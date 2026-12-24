@@ -913,10 +913,11 @@ GET /api/reports/periodic?period=day|week|month
 **测试会议清理命令行**（默认预览，删除前建议先备份 `data/`、`records/`、`uploads/`）：
 
 ```
-python cleanup_test_meetings.py                     # 预览标题含「并发实测」「真实长会议实测」的会议
+python cleanup_test_meetings.py                     # 预览标题含「并发实测」的会议（真实长会议实测类默认保留）
 python cleanup_test_meetings.py --apply             # 实际清理（库内记录 + 纪要目录 + 音频）
-python cleanup_test_meetings.py --ids 115,116 --apply
+python cleanup_test_meetings.py --ids 116,117 --apply
 python cleanup_test_meetings.py --pattern 临时测试 --pattern 联调 --apply
+python cleanup_test_meetings.py --pattern 真实长会议实测 --apply   # 仅当确实要清理长会议实测类时才用
 ```
 
 **用户管理命令行**（首次开启 `AUTH_REQUIRED=true` 之前需先建管理员）：

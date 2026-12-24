@@ -1751,12 +1751,20 @@
         返回 []，标题 contains(autoescape=True)）与 cleanup_meetings(ids, patterns, dry_run=True,
         roots=None)；summary 字段 mode='cleanup'/matched/matched_ids/removed/files_deleted/errors；
         dry_run 或空匹配不删除；删除时同样受 records/uploads 根目录约束。
-      * 新增 cleanup_test_meetings.py：DEFAULT_PATTERNS=('并发实测','真实长会议实测')，
-        参数 --pattern（可重复）/--ids 115,116/--apply（默认预览）；显式参数使内置模式失效，
+      * 新增 cleanup_test_meetings.py：DEFAULT_PATTERNS=('并发实测',)（「真实长会议实测」类默认保留，
+        如 58 分钟演示长会议 115；需清理时显式 --pattern 真实长会议实测），
+        参数 --pattern（可重复）/--ids 116,117/--apply（默认预览）；显式参数使内置模式失效，
         ids 与 pattern 取并集；只删 records/uploads 内路径。
       * 已在生产库执行：备份 7 场（115~121）的文件到 backup/test_meetings_20261224/，
         python cleanup_test_meetings.py 预览 matched 7，--apply 结果 removed 7、
         files_deleted 26、errors []；之后 99 场正式会议、测试标题 0、孤儿子表行 0、迁移到 v7。
+        随后按用户要求从 backup/meeting_analysis_20261224_224822.db 只恢复 115 长会议
+        （meeting 1 + transcription 452 + compliance_report 1 + meeting_speaker 6 +
+        structured_item 12 + compliance_risk 31，advisory 按 v7 口径回填为仅偏离主题 1），
+        并从 backup/test_meetings_20261224/ 恢复其 3 份纪要文档与原始/预处理音频；
+        最终 100 场会议（含 115 长会议），116~121 仍为已清理状态；恢复前另存
+        backup/meeting_analysis_20261224_before_restore115.db；默认清理模式改为只含「并发实测」，
+        防止再次误删长会议。
     - 历史列表分页与筛选（templates/index.html）：
       * 历史卡片增加 #meeting-filters：关键词、状态、部门、会议室、开始/结束日期、最低/最高分、
         每页条数（10/20/50，默认 20）；按钮 applyMeetingFilters() / resetMeetingFilters()；
