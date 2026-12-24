@@ -906,6 +906,19 @@ GET /api/reports/periodic?period=day|week|month
 `PUT /api/meetings/<id>` 可修改 `department_id`、`room_id`、`attendance_count`；
 `POST /api/meetings/<id>/reanalyze` 以任务队列方式重新分析（清空旧说话人 / 要点 / 风险子表后重建）。
 
+**`advisory` 口径（2026-12-24 起）**：`compliance_risk.advisory=1` 仅表示「偏离主题」类
+（提示、不扣分）；「表述不当」「风险词汇表」类为 0，参与扣分。`GET /api/risks?advisory=1`
+只返回偏离主题，`advisory=0` 只返回参与扣分的风险；该口径与合规评分一致，历史数据由迁移 v7 回填。
+
+**测试会议清理命令行**（默认预览，删除前建议先备份 `data/`、`records/`、`uploads/`）：
+
+```
+python cleanup_test_meetings.py                     # 预览标题含「并发实测」「真实长会议实测」的会议
+python cleanup_test_meetings.py --apply             # 实际清理（库内记录 + 纪要目录 + 音频）
+python cleanup_test_meetings.py --ids 115,116 --apply
+python cleanup_test_meetings.py --pattern 临时测试 --pattern 联调 --apply
+```
+
 **用户管理命令行**（首次开启 `AUTH_REQUIRED=true` 之前需先建管理员）：
 
 ```

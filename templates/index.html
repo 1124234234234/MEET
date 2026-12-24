@@ -280,6 +280,62 @@
 
             <div class="card">
                 <div class="card-title">📝 历史会议 <span id="meeting-total" style="font-size:13px; color:#999; font-weight:400;"></span></div>
+                <div id="meeting-filters" style="display:flex; flex-wrap:wrap; gap:10px 14px; align-items:flex-end; margin-bottom:12px;">
+                    <div>
+                        <label style="display:block; font-size:12px; color:#666; margin-bottom:3px;">标题关键字</label>
+                        <input id="meeting-filter-keyword" type="text" placeholder="搜索会议标题" style="padding:7px 10px; border:1px solid #d9d9d9; border-radius:6px; width:160px;" onkeydown="if(event.key==='Enter')applyMeetingFilters()">
+                    </div>
+                    <div>
+                        <label style="display:block; font-size:12px; color:#666; margin-bottom:3px;">状态</label>
+                        <select id="meeting-filter-status" style="padding:7px 10px; border:1px solid #d9d9d9; border-radius:6px;">
+                            <option value="">全部</option>
+                            <option value="finished">已完成</option>
+                            <option value="processing">处理中</option>
+                            <option value="failed">失败</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label style="display:block; font-size:12px; color:#666; margin-bottom:3px;">部门</label>
+                        <select id="meeting-filter-department" style="padding:7px 10px; border:1px solid #d9d9d9; border-radius:6px;">
+                            <option value="">全部</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label style="display:block; font-size:12px; color:#666; margin-bottom:3px;">会议室</label>
+                        <select id="meeting-filter-room" style="padding:7px 10px; border:1px solid #d9d9d9; border-radius:6px;">
+                            <option value="">全部</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label style="display:block; font-size:12px; color:#666; margin-bottom:3px;">开始日期</label>
+                        <input id="meeting-filter-start" type="date" style="padding:7px 10px; border:1px solid #d9d9d9; border-radius:6px;">
+                    </div>
+                    <div>
+                        <label style="display:block; font-size:12px; color:#666; margin-bottom:3px;">结束日期</label>
+                        <input id="meeting-filter-end" type="date" style="padding:7px 10px; border:1px solid #d9d9d9; border-radius:6px;">
+                    </div>
+                    <div>
+                        <label style="display:block; font-size:12px; color:#666; margin-bottom:3px;">最低分</label>
+                        <input id="meeting-filter-min-score" type="number" min="0" max="100" step="0.01" style="padding:7px 10px; border:1px solid #d9d9d9; border-radius:6px; width:76px;">
+                    </div>
+                    <div>
+                        <label style="display:block; font-size:12px; color:#666; margin-bottom:3px;">最高分</label>
+                        <input id="meeting-filter-max-score" type="number" min="0" max="100" step="0.01" style="padding:7px 10px; border:1px solid #d9d9d9; border-radius:6px; width:76px;">
+                    </div>
+                    <div>
+                        <label style="display:block; font-size:12px; color:#666; margin-bottom:3px;">每页</label>
+                        <select id="meeting-filter-page-size" style="padding:7px 10px; border:1px solid #d9d9d9; border-radius:6px;" onchange="applyMeetingFilters()">
+                            <option value="10">10 条</option>
+                            <option value="20" selected>20 条</option>
+                            <option value="50">50 条</option>
+                        </select>
+                    </div>
+                    <div style="display:flex; gap:8px;">
+                        <button class="btn btn-primary" onclick="applyMeetingFilters()">查询</button>
+                        <button class="btn btn-secondary" onclick="resetMeetingFilters()">重置</button>
+                    </div>
+                </div>
+                <div id="meeting-filter-error" style="display:none; color:#d4380d; font-size:13px; margin-bottom:8px;"></div>
                 <table class="table">
                     <thead>
                         <tr>
@@ -294,6 +350,11 @@
                     </thead>
                     <tbody id="meeting-list"></tbody>
                 </table>
+                <div id="meeting-pagination" style="display:flex; align-items:center; justify-content:flex-end; gap:10px; margin-top:12px; font-size:13px; color:#666;">
+                    <span id="meeting-page-info"></span>
+                    <button class="btn btn-secondary" id="meeting-prev-btn" onclick="goMeetingPage(-1)">上一页</button>
+                    <button class="btn btn-secondary" id="meeting-next-btn" onclick="goMeetingPage(1)">下一页</button>
+                </div>
             </div>
         </div>
 
@@ -2014,39 +2075,174 @@
             }
         }
 
-        async function loadMeetingList() {
-            const response = await fetch(`${API_BASE}/meetings?page_size=100`);
-            const result = await response.json();
-            const meetings = result.data || [];
+        // ===== 历史会议：服务端分页 + 多条件筛选 =====
+        const meetingListState = { page: 1, pageSize: 20, total: 0, totalPages: 0, optionsLoaded: false };
 
-            const tbody = document.getElementById('meeting-list');
-            if (meetings.length === 0) {
-                tbody.innerHTML = '<tr><td colspan="7" style="color:#999;">暂无会议记录</td></tr>';
+        function meetingFilterEl(id) {
+            return document.getElementById(id);
+        }
+
+        function meetingFilterString(id) {
+            const el = meetingFilterEl(id);
+            return el ? String(el.value || '').trim() : '';
+        }
+
+        async function loadMeetingFilterOptions() {
+            if (meetingListState.optionsLoaded) return;
+            meetingListState.optionsLoaded = true;
+            try {
+                const [deptResp, roomResp] = await Promise.all([
+                    fetch(`${API_BASE}/departments?page_size=100`),
+                    fetch(`${API_BASE}/rooms?page_size=100`)
+                ]);
+                const deptData = await deptResp.json();
+                const roomData = await roomResp.json();
+                const deptSel = meetingFilterEl('meeting-filter-department');
+                const roomSel = meetingFilterEl('meeting-filter-room');
+                if (deptSel && Array.isArray(deptData.data)) {
+                    const keep = deptSel.value;
+                    deptSel.innerHTML = '<option value="">全部</option>' + deptData.data.map(d =>
+                        `<option value="${d.id}">${escapeHtml(d.name)}</option>`).join('');
+                    deptSel.value = keep;
+                }
+                if (roomSel && Array.isArray(roomData.data)) {
+                    const keep = roomSel.value;
+                    roomSel.innerHTML = '<option value="">全部</option>' + roomData.data.map(r =>
+                        `<option value="${r.id}">${escapeHtml(r.name)}</option>`).join('');
+                    roomSel.value = keep;
+                }
+            } catch (e) {
+                meetingListState.optionsLoaded = false;
+                console.warn('加载部门/会议室选项失败', e);
+            }
+        }
+
+        async function loadMeetingList() {
+            await loadMeetingFilterOptions();
+            const state = meetingListState;
+            const pageSizeEl = meetingFilterEl('meeting-filter-page-size');
+            if (pageSizeEl) state.pageSize = parseInt(pageSizeEl.value, 10) || 20;
+            const page = Math.max(1, state.page || 1);
+
+            const params = new URLSearchParams();
+            params.set('page', String(page));
+            params.set('page_size', String(state.pageSize));
+            const keyword = meetingFilterString('meeting-filter-keyword');
+            if (keyword) params.set('keyword', keyword);
+            const status = meetingFilterString('meeting-filter-status');
+            if (status) params.set('status', status);
+            const dept = meetingFilterString('meeting-filter-department');
+            if (dept) params.set('department_id', dept);
+            const room = meetingFilterString('meeting-filter-room');
+            if (room) params.set('room_id', room);
+            const start = meetingFilterString('meeting-filter-start');
+            if (start) params.set('start_date', start);
+            const end = meetingFilterString('meeting-filter-end');
+            if (end) params.set('end_date', end);
+            const minScore = meetingFilterString('meeting-filter-min-score');
+            if (minScore !== '') params.set('min_score', minScore);
+            const maxScore = meetingFilterString('meeting-filter-max-score');
+            if (maxScore !== '') params.set('max_score', maxScore);
+
+            const errorEl = meetingFilterEl('meeting-filter-error');
+            if (errorEl) {
+                errorEl.style.display = 'none';
+                errorEl.textContent = '';
+            }
+            let result;
+            try {
+                const response = await fetch(`${API_BASE}/meetings?${params.toString()}`);
+                result = await response.json();
+                if (!response.ok || (result && result.code != null && result.code !== 200)) {
+                    if (errorEl) {
+                        errorEl.textContent = (result && result.message) || '查询失败，请检查筛选条件';
+                        errorEl.style.display = 'block';
+                    }
+                    return;
+                }
+            } catch (e) {
+                if (errorEl) {
+                    errorEl.textContent = '查询失败：' + e.message;
+                    errorEl.style.display = 'block';
+                }
                 return;
             }
-            tbody.innerHTML = meetings.map(m => `
-                <tr>
-                    <td>${m.id}</td>
-                    <td>${escapeHtml(m.title)}</td>
-                    <td>${new Date(m.date).toLocaleString()}</td>
-                    <td>${Math.round((m.duration || 0) / 60)}分钟</td>
-                    <td>${m.total_score != null ? `<span class="score-badge score-${getScoreClass(m.score_level)}">${m.total_score}</span>` : '--'}</td>
-                    <td>${m.status === 'finished' ? '已完成' : m.status === 'processing' ? '处理中' : '失败'}</td>
-                    <td>
-                        <div class="actions">
-                            <button class="btn btn-secondary" onclick="viewMeeting(${m.id})">查看</button>
-                            ${m.status === 'failed' ? `<button class="btn btn-primary" onclick="reanalyzeMeeting(${m.id}, this)">重新分析</button>` : ''}
-                            <button class="btn btn-primary" onclick="editMeeting(${m.id})">编辑</button>
-                            <button class="btn btn-danger" onclick="deleteMeeting(${m.id})">删除</button>
-                        </div>
-                    </td>
-                </tr>
-            `).join('');
 
-            const totalEl = document.getElementById('meeting-total');
-            if (totalEl && typeof result.total === 'number') {
-                totalEl.textContent = `共 ${result.total} 场会议`;
+            const meetings = result.data || [];
+            const total = Number(result.total || 0);
+            const totalPages = Math.max(1, Math.ceil(total / state.pageSize));
+            if (meetings.length === 0 && total > 0 && page > 1 && page !== totalPages) {
+                // 当前页因筛选/删除变空：回退到最后一页再查一次
+                state.page = totalPages;
+                return loadMeetingList();
             }
+            state.total = total;
+            state.totalPages = totalPages;
+
+            const tbody = meetingFilterEl('meeting-list');
+            if (!tbody) return;
+            if (meetings.length === 0) {
+                const hasFilter = keyword || status || dept || room || start || end
+                    || minScore !== '' || maxScore !== '';
+                tbody.innerHTML = `<tr><td colspan="7" style="color:#999;">${hasFilter ? '没有符合条件的会议' : '暂无会议记录'}</td></tr>`;
+            } else {
+                tbody.innerHTML = meetings.map(m => `
+                    <tr>
+                        <td>${m.id}</td>
+                        <td>${escapeHtml(m.title)}</td>
+                        <td>${new Date(m.date).toLocaleString()}</td>
+                        <td>${Math.round((m.duration || 0) / 60)}分钟</td>
+                        <td>${m.total_score != null ? `<span class="score-badge score-${getScoreClass(m.score_level)}">${m.total_score}</span>` : '--'}</td>
+                        <td>${m.status === 'finished' ? '已完成' : m.status === 'processing' ? '处理中' : '失败'}</td>
+                        <td>
+                            <div class="actions">
+                                <button class="btn btn-secondary" onclick="viewMeeting(${m.id})">查看</button>
+                                ${m.status === 'failed' ? `<button class="btn btn-primary" onclick="reanalyzeMeeting(${m.id}, this)">重新分析</button>` : ''}
+                                <button class="btn btn-primary" onclick="editMeeting(${m.id})">编辑</button>
+                                <button class="btn btn-danger" onclick="deleteMeeting(${m.id})">删除</button>
+                            </div>
+                        </td>
+                    </tr>
+                `).join('');
+            }
+
+            const totalEl = meetingFilterEl('meeting-total');
+            if (totalEl) totalEl.textContent = `共 ${total} 场会议`;
+            const infoEl = meetingFilterEl('meeting-page-info');
+            if (infoEl) {
+                infoEl.textContent = total > 0
+                    ? `第 ${page} / ${totalPages} 页 · 每页 ${state.pageSize} 条 · 共 ${total} 场`
+                    : '没有符合条件的会议';
+            }
+            const prevBtn = meetingFilterEl('meeting-prev-btn');
+            const nextBtn = meetingFilterEl('meeting-next-btn');
+            if (prevBtn) prevBtn.disabled = page <= 1;
+            if (nextBtn) nextBtn.disabled = page >= totalPages || total === 0;
+        }
+
+        function applyMeetingFilters() {
+            meetingListState.page = 1;
+            return loadMeetingList();
+        }
+
+        function resetMeetingFilters() {
+            ['meeting-filter-keyword', 'meeting-filter-status', 'meeting-filter-department',
+             'meeting-filter-room', 'meeting-filter-start', 'meeting-filter-end',
+             'meeting-filter-min-score', 'meeting-filter-max-score'].forEach(id => {
+                const el = meetingFilterEl(id);
+                if (el) el.value = '';
+            });
+            meetingListState.page = 1;
+            return loadMeetingList();
+        }
+
+        function goMeetingPage(delta) {
+            const state = meetingListState;
+            if (!state.totalPages || state.totalPages <= 1) return;
+            const target = Math.min(Math.max(1, state.page + delta), state.totalPages);
+            if (target === state.page) return;
+            state.page = target;
+            return loadMeetingList();
         }
 
         // ===== 纪要要点：展示 / 人工编辑 / 确认 / AI 重新抽取 =====

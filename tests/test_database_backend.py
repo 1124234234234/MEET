@@ -267,7 +267,7 @@ def test_compliance_risks():
     risk = j['data'][0]
     record('风险字段完整（类别 / 时间 / 需复核）',
            risk['category'] == '表述不当' and risk['severity'] == 'high'
-           and abs((risk['start_time'] or 0) - 30.0) < 0.01 and risk.get('advisory') in (True, 1))
+           and abs((risk['start_time'] or 0) - 30.0) < 0.01 and risk.get('advisory') in (False, 0))
     j = _js(client.get('/api/risks?keyword=保本&severity=high'))
     record('风险按关键词 / 严重程度筛选', j.get('code') == 200 and len(j['data']) == 1
            and j['data'][0]['meeting_title'] == '风险测试')

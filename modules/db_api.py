@@ -755,6 +755,7 @@ def api_list_risks():
     severity = (request.args.get('severity') or '').strip()
     meeting_id = request.args.get('meeting_id', type=int)
     department_id = request.args.get('department_id', type=int)
+    advisory = (request.args.get('advisory') or '').strip().lower()
     if category:
         query = query.filter(ComplianceRisk.category.ilike(f'%{category}%'))
     if keyword:
@@ -765,6 +766,10 @@ def api_list_risks():
         query = query.filter(ComplianceRisk.meeting_id == meeting_id)
     if department_id:
         query = query.filter(Meeting.department_id == department_id)
+    if advisory in ('1', 'true', 'yes', 'on'):
+        query = query.filter(ComplianceRisk.advisory.is_(True))
+    elif advisory in ('0', 'false', 'no', 'off'):
+        query = query.filter(ComplianceRisk.advisory.is_(False))
     start_date = _parse_date(request.args.get('start_date') or '')
     end_date = _parse_date(request.args.get('end_date') or '')
     if start_date:

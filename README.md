@@ -549,12 +549,13 @@ python reanalyze_minutes.py --dry-run         # 先看会变多少，不写库
 ## 八、测试
 
 ```bash
-python tests/run_all_tests.py                  # 全部测试（24 个文件，约 15 分钟）
+python tests/run_all_tests.py                  # 全部测试（25 个文件，约 15 分钟）
 python tests/run_all_tests.py --with-text-models  # 连大模型摘要一起测（更吃内存）
 python tests/run_all_tests.py --quick          # 只跑语音链路与实时转写
 python tests/test_minutes_quality.py           # 纪要结构/待办/决议/数字校验（不加载模型）
 python tests/test_data_retention.py            # 会议数据保存周期清理（不加载模型）
 python tests/test_database_backend.py          # 数据库后端：迁移/组织/说话人/要点/风险/账号/审计（不加载模型）
+python tests/test_p0_fixes.py                  # P0 修复：风险仅提示标记与回填、测试会议清理、历史分页与筛选（不加载模型）
 python tests/test_periodic_report.py           # 日报/周报/月报分桶与统计（不加载模型）
 python tests/test_topic_drift.py               # 合规“偏离主题”语义检测（假模型，不加载模型）
 python tests/test_score_stability.py           # 合规评分稳定性（偏差不扣分、取整同分；不加载模型）
@@ -687,6 +688,9 @@ python tests/make_ground_truth_audio.py        # 重新生成带标注的测试�
   合规报告记录，以及 `records/` 纪要目录、`uploads/` 原始与预处理音频；支持
   `--dry-run`（只统计）和 `--list`（列出过期会议）。只删除 records 与 uploads 目录内
   的路径，其它路径会被跳过并记录，避免误删。
+- **测试会议清理**：`python cleanup_test_meetings.py` 预览列出标题含「并发实测」「真实长会议实测」
+  的测试会议，`--apply` 才删除（同样只删 records/uploads 内路径）；`--ids` 按会议 ID、
+  `--pattern` 按自定义标题片段清理，详见「P0 修复」小节。
 - **周期报表**：合规报告页提供「生成日报/周报/月报」按钮，按天/周/月汇总会议场次、
   平均合规评分、风险内容与遗漏要点数量、发言人数（音频侧只能统计发言人数，
   不等同于视频画面识别的人头数）。
@@ -713,7 +717,7 @@ python tests/make_ground_truth_audio.py        # 重新生成带标注的测试�
   `participant_count`（应到）、`attendance_count`（实到）4 列。
 - **启动自动迁移**：服务启动时执行 `modules/migrations.py` 的 `run_migrations()`，按版本
   幂等执行（v1 旧库补列 → v2 部门/会议室 → v3~v5 从旧 JSON 回填说话人、要点、风险
-  → v6 默认设置），旧数据自动升级，不需要手工写 SQL；生产库副本实测 106 场会议迁移后
+  → v6 默认设置 → v7 修正风险仅提示标记），旧数据自动升级，不需要手工写 SQL；生产库副本实测 106 场会议迁移后
   生成 152 个说话人、39 条要点、106 条风险，重复执行不再改动。
 - **会议可按部门 / 会议室 / 日期 / 分数组合查询**：`GET /api/meetings` 新增
   `department_id`、`room_id` 等筛选；部门、会议室、用户、设置、任务、审计、要点、风险
@@ -733,4 +737,20 @@ python tests/make_ground_truth_audio.py        # 重新生成带标注的测试�
 - **数据保留与报表存档**：生成日报 / 周报 / 月报时会把统计与 HTML 存入 `periodic_report`，
   可在 `/api/reports/periodic/saved` 查看与重新下载。
 - 新测试 `tests/test_database_backend.py`（97 项）覆盖迁移 / 部门 / 会议室 / 说话人 /
-  要点 / 风险 / 设置 / 账号与鉴权 / 任务流水 / 审计 / 级联清理；全量测试共 24 个文件。
+  要点 / 风险 / 设置 / 账号与鉴权 / 任务流水 / 审计 / 级联清理；全量测试共 25 个文件。
+
+### P0 修复：风险标记口径、测试数据清理、历史列表分页筛选（2026-12-24）
+
+- **「仅提示」标记口径修正**：`compliance_risk.advisory` 现在只有「偏离主题」类为 1
+  （仅提示、不扣分）；「表述不当」「风险词汇表」类固定为 0，参与扣分。
+  `GET /api/risks` 的 `advisory=1/0` 筛选按此口径返回结果，与评分规则一致。
+  旧数据由迁移 v7（`fix_risk_advisory`）按类别自动回填，重复执行不会产生变化。
+- **测试会议清理脚本**：`python cleanup_test_meetings.py` 默认预览匹配「并发实测」「真实长会议实测」
+  两类测试标题的会议；加 `--apply` 才执行删除（库内会议/转写/报告/风险 + records 纪要目录 +
+  uploads 原始与预处理音频，只删 records/uploads 内路径）。也支持 `--ids 115,116` 按 ID 清理、
+  `--pattern 自定义标题片段`（可重复）。生产库已按此清理 7 场测试会议（115~121），清理前文件
+  留底在 `backup/test_meetings_20261224/`，清理后正式会议 99 场。
+- **历史会议列表分页与筛选**：前端不再固定拉取 100 条，改为分页（默认每页 20，可选 10/20/50，
+  显示「第 x / y 页 · 共 N 场」）并接入后端已有筛选：关键词、状态、部门、会议室、开始/结束日期、
+  最低/最高分；查询/重置/上一页/下一页按钮与错误提示。`loadMeetingList()` 把全部条件拼进
+  `GET /api/meetings` 查询参数，部门/会议室下拉选项来自 `/api/departments`、`/api/rooms`。

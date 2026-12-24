@@ -9,13 +9,14 @@
     from modules.migrations import run_migrations
     run_migrations()          # app 初始化时调用（db.create_all() 之后）
 
-迁移清单（v1 为历史结构补齐，v2~v6 为数据库后端 v2 新增）：
+迁移清单（v1 为历史结构补齐，v2~v6 为数据库后端 v2 新增，v7 为数据修正）：
   v1 legacy_meeting_columns  老库补齐会议表的 action_items/decisions/... 列
   v2 meeting_org_columns     会议表新增部门/会议室/参会人数列与索引
   v3 backfill_speakers       按转写回填 meeting_speaker 与 participant_count
   v4 backfill_structured     回填 structured_item（决定/要求）
   v5 backfill_compliance_risks 回填 compliance_risk（风险明细）
   v6 default_settings        写入 system_setting 默认项（数据保存周期）
+  v7 fix_risk_advisory       修正 compliance_risk.advisory：仅“偏离主题”为仅提示
 """
 import json
 
@@ -23,7 +24,7 @@ from sqlalchemy import inspect, text
 
 from database import db
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 # 与历史 meeting_store.ensure_schema() 完全一致的列（老库兼容）
 _LEGACY_MEETING_COLUMNS = [
@@ -158,6 +159,16 @@ def _m6_default_settings():
     db.session.commit()
 
 
+def _m7_fix_risk_advisory():
+    """修正历史同步记录：只有“偏离主题”类是仅提示，其余风险参与扣分。"""
+    if not _table_exists('compliance_risk'):
+        return
+    db.session.execute(text(
+        "UPDATE compliance_risk SET advisory = "
+        "CASE WHEN category = '偏离主题' THEN 1 ELSE 0 END"))
+    db.session.commit()
+
+
 MIGRATIONS = [
     (1, 'legacy_meeting_columns', _m1_legacy_meeting_columns),
     (2, 'meeting_org_columns', _m2_meeting_org_columns),
@@ -165,6 +176,7 @@ MIGRATIONS = [
     (4, 'backfill_structured', _m4_backfill_structured),
     (5, 'backfill_compliance_risks', _m5_backfill_compliance_risks),
     (6, 'default_settings', _m6_default_settings),
+    (7, 'fix_risk_advisory', _m7_fix_risk_advisory),
 ]
 
 

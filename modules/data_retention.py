@@ -103,28 +103,97 @@ def prune_meetings(days=None, dry_run=True, roots=None, now=None):
         return summary
 
     for meeting in meetings:
-        # 磁盘文件：纪要目录 + 上传音频 + 预处理音频
-        _remove_path(meeting.documents_dir, allowed_roots,
-                     summary['files_deleted'], summary['errors'])
-        _remove_path(meeting.audio_path, allowed_roots,
-                     summary['files_deleted'], summary['errors'])
-        if meeting.audio_path:
-            base, ext = os.path.splitext(meeting.audio_path)
-            if ext:
-                _remove_path(base + '_processed.wav', allowed_roots,
-                             summary['files_deleted'], summary['errors'])
+        _delete_meeting(meeting, allowed_roots, summary)
 
-        # 数据库记录
-        Transcription.query.filter_by(meeting_id=meeting.id).delete()
-        ComplianceReport.query.filter_by(meeting_id=meeting.id).delete()
+    db.session.commit()
+    return summary
+
+
+def _delete_meeting(meeting, allowed_roots, summary):
+    """删除一场会议的磁盘文件与数据库记录（不 commit）。"""
+    from database import db
+    from models import ComplianceReport, Transcription
+
+    # 磁盘文件：纪要目录 + 上传音频 + 预处理音频
+    _remove_path(meeting.documents_dir, allowed_roots,
+                 summary['files_deleted'], summary['errors'])
+    _remove_path(meeting.audio_path, allowed_roots,
+                 summary['files_deleted'], summary['errors'])
+    if meeting.audio_path:
+        base, ext = os.path.splitext(meeting.audio_path)
+        if ext:
+            _remove_path(base + '_processed.wav', allowed_roots,
+                         summary['files_deleted'], summary['errors'])
+        # 上传链路对原始音频的文件名带 _original，处理器产物按去后缀命名
+        if base.endswith('_original'):
+            processed = base[:-len('_original')] + '_processed.wav'
+            _remove_path(processed, allowed_roots,
+                         summary['files_deleted'], summary['errors'])
+
+    # 数据库记录
+    Transcription.query.filter_by(meeting_id=meeting.id).delete()
+    ComplianceReport.query.filter_by(meeting_id=meeting.id).delete()
+    try:
+        from modules import db_sync
+
+        db_sync.delete_meeting_children(meeting.id)
+    except Exception as exc:
+        summary['errors'].append(f'清理子表失败 meeting {meeting.id}: {exc}')
+    db.session.delete(meeting)
+    summary['removed'] += 1
+
+
+def list_cleanup_meetings(ids=None, patterns=None):
+    """
+    按会议 ID 或标题关键字列出待清理的会议（两者取并集；都为空返回空列表）。
+
+    用于清理误入正式库的测试会议（例如「并发实测」「真实长会议实测」）。
+    """
+    from models import Meeting
+
+    id_list = []
+    for value in ids or []:
         try:
-            from modules import db_sync
+            id_list.append(int(value))
+        except (TypeError, ValueError):
+            continue
+    pat_list = [str(p).strip() for p in (patterns or []) if str(p).strip()]
+    if not id_list and not pat_list:
+        return []
 
-            db_sync.delete_meeting_children(meeting.id)
-        except Exception as exc:
-            summary['errors'].append(f'清理子表失败 meeting {meeting.id}: {exc}')
-        db.session.delete(meeting)
-        summary['removed'] += 1
+    from sqlalchemy import or_
 
+    conditions = []
+    if id_list:
+        conditions.append(Meeting.id.in_(id_list))
+    for pattern in pat_list:
+        conditions.append(Meeting.title.contains(pattern, autoescape=True))
+    return Meeting.query.filter(or_(*conditions)).order_by(Meeting.id).all()
+
+
+def cleanup_meetings(ids=None, patterns=None, dry_run=True, roots=None):
+    """
+    清理指定 ID / 标题关键字的会议（如测试场次）。
+
+    与按保存周期清理使用同一套删除逻辑与路径安全约束；默认 dry_run=True。
+    """
+    from database import db
+
+    records_root, uploads_root = roots if roots else _default_roots()
+    allowed_roots = [root for root in (records_root, uploads_root) if root]
+    meetings = list_cleanup_meetings(ids=ids, patterns=patterns)
+    summary = {
+        'mode': 'cleanup',
+        'dry_run': dry_run,
+        'matched': len(meetings),
+        'matched_ids': [meeting.id for meeting in meetings],
+        'removed': 0,
+        'files_deleted': [],
+        'errors': [],
+    }
+    if dry_run or not meetings:
+        return summary
+    for meeting in meetings:
+        _delete_meeting(meeting, allowed_roots, summary)
     db.session.commit()
     return summary

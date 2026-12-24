@@ -199,17 +199,22 @@ def sync_compliance_risks(meeting, report=None, commit=False):
     for marker in markers or []:
         if not isinstance(marker, dict):
             continue
+        category = (marker.get('category') or '')[:50]
+        # 只有“偏离主题”属于仅提示（advisory，不参与扣分）的风险；风险词汇表 /
+        # 表述不当等必须参与扣分。旧报告里多数 marker 没有 advisory 字段，
+        # 不能再用“缺省为 True”的老逻辑，否则所有风险都会被当成仅提示。
+        advisory = category == '偏离主题'
         item = ComplianceRisk(
             meeting_id=meeting.id,
             report_id=getattr(report, 'id', None),
-            category=(marker.get('category') or '')[:50],
+            category=category,
             keyword=(marker.get('keyword') or '')[:255],
             text=str(marker.get('text') or ''),
             start_time=_to_seconds(marker.get('start_time', marker.get('start'))),
             end_time=_to_seconds(marker.get('end_time', marker.get('end'))),
             severity=(marker.get('severity') or '')[:20],
             source=(marker.get('source') or '')[:20],
-            advisory=bool(marker.get('advisory', True)),
+            advisory=advisory,
         )
         db.session.add(item)
         count += 1

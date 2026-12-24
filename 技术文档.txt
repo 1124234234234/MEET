@@ -1679,11 +1679,12 @@
         created_by）；
       * SystemSetting（key 唯一, value），默认 key：data_retention_days、
         analysis_max_concurrent；SchemaMigration（version 唯一, name, applied_at）。
-    - 迁移模块 modules/migrations.py：MIGRATIONS 列表版本 1~6，run_migrations(verbose=True)
+    - 迁移模块 modules/migrations.py：MIGRATIONS 列表版本 1~7，run_migrations(verbose=True)
       逐条执行并写入 schema_migration，已有版本跳过，失败记录到返回 dict 的 failed；
       v1 给旧 meeting 表补 4 列（ALTER TABLE/PRAGMA）；v2 建部门/会议室；v3~v5 条
       （每场会议的 speakers / decisions+action_items / risk_time_markers）幂等回填到新子表，
-      已有子表行不重复回填；v6 写入默认设置；app.py 初始化时
+      已有子表行不重复回填；v6 写入默认设置；v7 按类别修正 compliance_risk.advisory
+      （只有 category='偏离主题' 为 1，其余为 0）；app.py 初始化时
       meeting_store.ensure_schema() → migrations.run_migrations()，启动后读 SystemSetting
       覆盖 Config.DATA_RETENTION_DAYS / ANALYSIS_MAX_CONCURRENT 并 configure 队列。
       生产库副本实测：106 会议 → 152 说话人、39 要点、106 风险、2 设置；二次运行全跳过。
@@ -1729,3 +1730,48 @@
       test_periodic_report 12/12；tests/run_all_tests.py 计划加入该文件（共 24 个）。
     - 文档：README、API_DOC（新增第 10 节与 401/403/409/429）、部署说明（六点六与升级说明）、
       技术文档、功能检验报告同步。
+
+  11.13 P0 修复：风险仅提示标记口径、测试会议清理、历史列表分页筛选（2026-12-24）
+    - 风险仅提示标记：
+      * 根因：modules/db_sync.py sync_compliance_risks 写入 advisory 时取
+        bool(marker.get('advisory', True))，合规检查器只有「偏离主题」带 advisory=True，
+        其它风险 marker 不带该键，默认 True 导致「表述不当」「风险词汇表」也被标成仅提示。
+        生产库 106 条 compliance_risk 全部 advisory=1（表述不当 41、风险词汇表 23 本应参与扣分）。
+      * 修复：先取 category=(marker.get('category') or '')[:50]，advisory = category == '偏离主题'；
+        modules/migrations.py 版本 7 'fix_risk_advisory' 执行
+        UPDATE compliance_risk SET advisory = CASE WHEN category = '偏离主题' THEN 1 ELSE 0 END；
+        SCHEMA_VERSION 6→7，MIGRATIONS 追加 (7, 'fix_risk_advisory', _m7_fix_risk_advisory)。
+      * modules/db_api.py api_list_risks 支持 advisory 参数：1/true/yes/on → advisory IS 1，
+        0/false/no/off → IS 0；不传返回全部。
+      * 生产库清理测试会议后复核：advisory [(0, 64), (1, 9)]；
+        偏离主题 1×9、表述不当 0×41、风险词汇表 0×23。
+    - 测试会议清理：
+      * modules/data_retention.py 抽取 _delete_meeting(meeting, allowed_roots, summary)，
+        prune_meetings 复用；新增 list_cleanup_meetings(ids=None, patterns=None)（并集，空条件
+        返回 []，标题 contains(autoescape=True)）与 cleanup_meetings(ids, patterns, dry_run=True,
+        roots=None)；summary 字段 mode='cleanup'/matched/matched_ids/removed/files_deleted/errors；
+        dry_run 或空匹配不删除；删除时同样受 records/uploads 根目录约束。
+      * 新增 cleanup_test_meetings.py：DEFAULT_PATTERNS=('并发实测','真实长会议实测')，
+        参数 --pattern（可重复）/--ids 115,116/--apply（默认预览）；显式参数使内置模式失效，
+        ids 与 pattern 取并集；只删 records/uploads 内路径。
+      * 已在生产库执行：备份 7 场（115~121）的文件到 backup/test_meetings_20261224/，
+        python cleanup_test_meetings.py 预览 matched 7，--apply 结果 removed 7、
+        files_deleted 26、errors []；之后 99 场正式会议、测试标题 0、孤儿子表行 0、迁移到 v7。
+    - 历史列表分页与筛选（templates/index.html）：
+      * 历史卡片增加 #meeting-filters：关键词、状态、部门、会议室、开始/结束日期、最低/最高分、
+        每页条数（10/20/50，默认 20）；按钮 applyMeetingFilters() / resetMeetingFilters()；
+        #meeting-pagination（#meeting-page-info、#meeting-prev-btn、#meeting-next-btn，
+        goMeetingPage(±1)）；错误提示 #meeting-filter-error。
+      * JS: meetingListState{page,pageSize,total,totalPages,optionsLoaded}；
+        loadMeetingFilterOptions() 拉 /api/departments 与 /api/rooms 填充下拉并保留已选；
+        loadMeetingList() 组装全部筛选 + page/page_size 请求 GET /api/meetings，
+        不再固定 page_size=100；空页回退到最后一页；更新 total/页码/禁用按钮；
+        有筛选时无结果提示“没有符合条件的会议”，否则“暂无会议记录”。
+      * 后端未改动列表接口（已有 page/page_size 与筛选）；仅 /api/risks 增加 advisory 参数。
+    - 测试：新增 tests/test_p0_fixes.py 34/34（advisory 同步/筛选/迁移回填幂等、
+      cleanup 预览/apply/级联/并集/越界保护、分页与全部筛选/非法日期 400/page_size 上限、
+      前端控件与请求参数静态检查）；test_database_backend.py 更新 advisory 期望后 97/97；
+      回归 test_data_retention 10/10、test_periodic_report 12/12；
+      tests/run_all_tests.py 计划加入 test_p0_fixes.py（共 25 个测试文件）。
+    - 文档：README（P0 修复小节、测试列表）、API_DOC（advisory 口径与清理命令）、部署说明
+      （测试会议清理、升级自检）、技术文档与功能检验报告同步。

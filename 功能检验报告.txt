@@ -848,3 +848,25 @@ bge-small-zh-v1.5 句向量余弦相似度；与关键词命中（权重 10 分�
     - `tests/test_database_backend.py` 97/97；回归 `test_data_retention.py` 10/10、
       `test_periodic_report.py` 12/12；`run_all_tests.py` 计划加入该文件（共 24 个）；
       py_compile 通过；README / API_DOC / 部署说明 / 技术文档 / 功能检验报告同步。
+
+63. **P0 修复：风险「仅提示」标记口径、测试会议清理、历史列表分页筛选**（2026-12-24）：
+    - 问题 1：库内 106 条 compliance_risk 全部 advisory=1（含「表述不当」41、「风险词汇表」23，
+      本应参与扣分）。根因 db_sync.sync_compliance_risks 的默认值
+      bool(marker.get('advisory', True))；修复为 advisory = category == '偏离主题'，
+      迁移 v7 按类别回填全部历史数据；/api/risks?advisory=1 只返回偏离主题，
+      advisory=0 只返回参与扣分的风险。
+    - 问题 2：库里混有测试会议（115 真实长会议实测-长江电力、116~121 并发实测-*）。
+      新增 cleanup_test_meetings.py（默认预览匹配「并发实测」「真实长会议实测」标题，
+      --apply / --ids / --pattern），复用 data_retention 的删除逻辑并受 records/uploads 根目录约束。
+      已备份 7 场测试会议文件到 backup/test_meetings_20261224/ 后执行清理：
+      removed 7、files_deleted 26、errors []；清理后正式会议 99 场、测试标题 0、孤儿表行 0。
+      advisory 复核：[(0,64),(1,9)]，偏离主题 1×9、表述不当 0×41、风险词汇表 0×23。
+    - 问题 3：历史列表前端固定拉 page_size=100 且无筛选界面。前端改为分页（默认每页 20，
+      可选 10/20/50，页码与上一页/下一页）并接入关键词、状态、部门、会议室、开始/结束日期、
+      最低/最高分筛选；loadMeetingList 把全部条件传入 GET /api/meetings；
+      部门/会议室下拉来自 /api/departments、/api/rooms。
+    - 测试：`tests/test_p0_fixes.py` 34/34（advisory 同步与筛选、迁移 v7 回填与幂等、
+      cleanup 预览/apply/级联/并集/越界保护、分页与筛选/日期校验/page_size 上限、
+      前端控件静态检查）；`test_database_backend.py` 97/97；回归 `test_data_retention.py` 10/10、
+      `test_periodic_report.py` 12/12；py_compile、node --check 通过；
+      `tests/run_all_tests.py` 计划加入该文件（共 25 个测试文件）；文档五处同步。
