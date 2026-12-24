@@ -75,7 +75,12 @@ def prune_meetings(days=None, dry_run=True, roots=None, now=None):
     from models import ComplianceReport, Meeting, Transcription
 
     if days is None:
-        days = Config.DATA_RETENTION_DAYS
+        try:
+            from modules import migrations
+
+            days = migrations.default_retention_days(Config.DATA_RETENTION_DAYS)
+        except Exception:
+            days = Config.DATA_RETENTION_DAYS
 
     if not days or days <= 0:
         return {'mode': 'disabled', 'days': days, 'dry_run': dry_run,
@@ -112,6 +117,12 @@ def prune_meetings(days=None, dry_run=True, roots=None, now=None):
         # 数据库记录
         Transcription.query.filter_by(meeting_id=meeting.id).delete()
         ComplianceReport.query.filter_by(meeting_id=meeting.id).delete()
+        try:
+            from modules import db_sync
+
+            db_sync.delete_meeting_children(meeting.id)
+        except Exception as exc:
+            summary['errors'].append(f'清理子表失败 meeting {meeting.id}: {exc}')
         db.session.delete(meeting)
         summary['removed'] += 1
 

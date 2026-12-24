@@ -72,6 +72,12 @@ class Config:
     # 内存/CPU 更充裕的机器可在启动前设置环境变量 ANALYSIS_MAX_CONCURRENT=2。
     ANALYSIS_MAX_CONCURRENT = max(1, int(os.environ.get('ANALYSIS_MAX_CONCURRENT', '1') or 1))
 
+    # 数据库后端 v2：访问控制。默认 false 保持旧行为（局域网免登录直接使用）；
+    # 设 AUTH_REQUIRED=true 后除 /api/health 与 /api/auth/login 外都需要登录，
+    # 写操作（POST/PUT/PATCH/DELETE）至少需要 manager 角色，admin 才能管理用户/设置。
+    AUTH_REQUIRED = os.environ.get('AUTH_REQUIRED', 'false').lower() in {'1', 'true', 'yes', 'on'}
+    AUTH_SESSION_HOURS = _env_float('AUTH_SESSION_HOURS', 12.0)
+
     # 实时转写的“识别中”预览与实时语义合规：
     #   REALTIME_INTERIM_SECONDS        缓冲里的话还没说定时，隔多久先给一行灰色“识别中”
     #                                   （只做预览，不写入分句历史、不参与合规/落库）

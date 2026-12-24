@@ -828,4 +828,23 @@ bge-small-zh-v1.5 句向量余弦相似度；与关键词命中（权重 10 分�
       会议 115 探针 943.7 秒，dropped 5 / invalid 1，decisions 0、actions 10（含“回答折旧问题”
       这类问答噪声，需人工编辑/确认）。`tests/test_minutes_extraction.py` 88/88、
       `test_minutes_quality.py` 44/44、`test_meeting_documents.py` 74/74 回归通过；
-    - py_compile、node --check 通过；`run_all_tests.py` 23 个文件；文档同步。
+    - py_compile、node --check 通过；`run_all_tests.py` 24 个文件；文档同步。
+
+62. **数据库后端 v2：结构化表 + 自动迁移 + 账号权限 + 审计/任务流水 + 设置与自动清理**（2026-12-24）：
+    - models.py 新增 11 张表（department、meeting_room、meeting_speaker、structured_item、
+      compliance_risk、analysis_job、app_user、user_session、audit_log、periodic_report、
+      system_setting）+ schema_migration 迁移记录表，meeting 新增 department_id / room_id /
+      participant_count / attendance_count；
+    - modules/migrations.py：启动自动迁移 v1~v6 幂等，旧 JSON（说话人 / 要点 / 风险）回填新表；
+      生产库副本实测 106 场会议 → 152 说话人、39 要点、106 风险，第二次执行全部跳过；
+    - modules/db_sync.py 同步/审计/存档/任务流水/级联删除；modules/auth.py PBKDF2 密码、
+      token Cookie/Bearer、角色 viewer/manager/admin、会话吊销；AUTH_REQUIRED 默认 false
+      保持旧页面不登录也能用；新增 manage_users.py（create-admin / reset-password / list）；
+    - modules/db_api.py 新接口：/api/auth/*、/api/users、/api/departments、/api/rooms、
+      /api/meetings/<id>/speakers|items|risks、/api/items、/api/risks、/api/settings、
+      /api/jobs、/api/audit-logs、/api/reports/periodic/saved；GET /api/meetings 新增
+      department_id / room_id 筛选；PUT /api/meetings/<id> 可改部门/会议室/实到人数；
+      reanalyze 走队列；周期报表存档；main() 每 6 小时按设置自动清理过期会议；
+    - `tests/test_database_backend.py` 97/97；回归 `test_data_retention.py` 10/10、
+      `test_periodic_report.py` 12/12；`run_all_tests.py` 计划加入该文件（共 24 个）；
+      py_compile 通过；README / API_DOC / 部署说明 / 技术文档 / 功能检验报告同步。

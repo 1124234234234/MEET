@@ -549,11 +549,12 @@ python reanalyze_minutes.py --dry-run         # 先看会变多少，不写库
 ## 八、测试
 
 ```bash
-python tests/run_all_tests.py                  # 全部测试（23 个文件，约 15 分钟）
+python tests/run_all_tests.py                  # 全部测试（24 个文件，约 15 分钟）
 python tests/run_all_tests.py --with-text-models  # 连大模型摘要一起测（更吃内存）
 python tests/run_all_tests.py --quick          # 只跑语音链路与实时转写
 python tests/test_minutes_quality.py           # 纪要结构/待办/决议/数字校验（不加载模型）
 python tests/test_data_retention.py            # 会议数据保存周期清理（不加载模型）
+python tests/test_database_backend.py          # 数据库后端：迁移/组织/说话人/要点/风险/账号/审计（不加载模型）
 python tests/test_periodic_report.py           # 日报/周报/月报分桶与统计（不加载模型）
 python tests/test_topic_drift.py               # 合规“偏离主题”语义检测（假模型，不加载模型）
 python tests/test_score_stability.py           # 合规评分稳定性（偏差不扣分、取整同分；不加载模型）
@@ -698,3 +699,38 @@ python tests/make_ground_truth_audio.py        # 重新生成带标注的测试�
 - 风险识别区分「禁止语境」——例如合规培训中说「禁止使用保本保收益这类表述」
   不会被误判为风险内容。
 - 评分为 90 及以上为「优秀」，75 及以上为「良好」，60 及以上为「合格」，其余为「不合格」。
+
+### 数据库后端 v2：结构化表、迁移、账号与队列（2026-12-24）
+
+- **结构化数据表**（共 17 张表，SQLite，`data/meeting_analysis.db`）：在原有 `meeting` /
+  `transcription` / `knowledge_base` / `compliance_report` / `score_weight` 之外新增
+  `department`（部门）、`meeting_room`（会议室）、`meeting_speaker`（每场会议发言人与实到）、
+  `structured_item`（会议决定 / 行动项的负责人、截止时间、状态、证据时间点）、
+  `compliance_risk`（风险与提醒时间点，可筛选）、`analysis_job`（分析任务流水与进度）、
+  `app_user` / `user_session`（账号与登录会话）、`audit_log`（审计日志）、
+  `periodic_report`（日报 / 周报 / 月报存档）、`system_setting`（系统设置）、
+  `schema_migration`（迁移记录）；`meeting` 新增 `department_id`、`room_id`、
+  `participant_count`（应到）、`attendance_count`（实到）4 列。
+- **启动自动迁移**：服务启动时执行 `modules/migrations.py` 的 `run_migrations()`，按版本
+  幂等执行（v1 旧库补列 → v2 部门/会议室 → v3~v5 从旧 JSON 回填说话人、要点、风险
+  → v6 默认设置），旧数据自动升级，不需要手工写 SQL；生产库副本实测 106 场会议迁移后
+  生成 152 个说话人、39 条要点、106 条风险，重复执行不再改动。
+- **会议可按部门 / 会议室 / 日期 / 分数组合查询**：`GET /api/meetings` 新增
+  `department_id`、`room_id` 等筛选；部门、会议室、用户、设置、任务、审计、要点、风险
+  等管理接口见 `API_DOC.md` 第 10 节。
+- **账号与角色（可选开启）**：默认 `AUTH_REQUIRED=false`，接口与旧版页面行为不变；
+  设为 `true` 后除 `/api/health`、`/api/auth/login` 外所有接口都需要登录
+  （`Authorization: Bearer <token>` 或登录下发的 HttpOnly Cookie `voice_reco_token`）。
+  角色 `admin`（全部）/ `manager`（业务可写，用户管理仅 admin）/ `viewer`（只读）。
+  首次开启前用 `python manage_users.py create-admin 用户名 密码` 创建管理员；
+  `reset-password` 重置密码、`list` 查看用户。密码使用 PBKDF2 加盐哈希，会话只保存
+  token 的摘要并带过期时间，改密 / 停用 / 重置密码会吊销旧会话。
+- **自动清理**：`DATA_RETENTION_DAYS` 仍可经环境变量设置；启动后后台线程每 6 小时
+  按当天设置清理一次过期会议（同时清理子表记录），`system_setting.data_retention_days`
+  可在 `/api/settings` 中修改并在下一次清理时生效（0 = 永久保留）。
+- **分析并发数可在线修改**：`system_setting.analysis_max_concurrent` 经 `/api/settings`
+  保存，下次启动生效（写入 `ANALYSIS_MAX_CONCURRENT`）。
+- **数据保留与报表存档**：生成日报 / 周报 / 月报时会把统计与 HTML 存入 `periodic_report`，
+  可在 `/api/reports/periodic/saved` 查看与重新下载。
+- 新测试 `tests/test_database_backend.py`（97 项）覆盖迁移 / 部门 / 会议室 / 说话人 /
+  要点 / 风险 / 设置 / 账号与鉴权 / 任务流水 / 审计 / 级联清理；全量测试共 24 个文件。

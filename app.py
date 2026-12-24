@@ -26,9 +26,13 @@ from database import db
 
 db.init_app(app)
 
-from models import Meeting, Transcription, KnowledgeBase, ComplianceReport, ScoreWeight
+from models import (
+    AnalysisJob, AppUser, AuditLog, ComplianceReport, ComplianceRisk, Department,
+    KnowledgeBase, Meeting, MeetingRoom, MeetingSpeaker, PeriodicReport,
+    ScoreWeight, StructuredItem, SystemSetting, Transcription,
+)
 from modules.meeting_detector import count_participants, analyze_participation_distribution
-from modules import meeting_store, minutes_extractor, minutes_writer
+from modules import db_sync, meeting_store, migrations, minutes_extractor, minutes_writer
 from modules.task_queue import analysis_queue
 
 # 整场分析并发上限（上传 / 重新分析 / 实时收尾共用同一个 FIFO 队列）
@@ -39,6 +43,13 @@ analysis_queue.configure(app.config.get('ANALYSIS_MAX_CONCURRENT', 1))
 # 启动时实时转写完全不可用（连接成功但没有任何事件处理器）。
 from modules.funasr_transcriber import register_socketio_events
 register_socketio_events(socketio)
+
+# 数据库后端 v2（2026-12-24）：登录/角色拦截 + 组织/用户/要点/风险/审计等接口
+from modules.auth import current_user as _auth_current_user, init_auth
+from modules.db_api import db_bp
+
+init_auth(app)
+app.register_blueprint(db_bp)
 
 # 语音识别与模型加载：统一走 asr_engine（FunASR 优先，Whisper 自动兜底）
 _engine_lock = threading.Lock()
@@ -133,6 +144,9 @@ def get_meetings():
     max_score = request.args.get('max_score', type=float)
     start_date = request.args.get('start_date')
     end_date = request.args.get('end_date')
+    keyword = (request.args.get('keyword') or '').strip()
+    department_id = request.args.get('department_id', type=int)
+    room_id = request.args.get('room_id', type=int)
     include_compliance = parse_bool(request.args.get('include_compliance'), default=False)
 
     query = Meeting.query
@@ -153,6 +167,12 @@ def get_meetings():
             query = query.filter(Meeting.date < datetime.fromisoformat(end_date) + timedelta(days=1))
         except ValueError:
             return jsonify({'code': 400, 'message': 'end_date 格式应为 YYYY-MM-DD'}), 400
+    if keyword:
+        query = query.filter(Meeting.title.ilike(f'%{keyword}%'))
+    if department_id:
+        query = query.filter(Meeting.department_id == department_id)
+    if room_id:
+        query = query.filter(Meeting.room_id == room_id)
 
     meetings = query.order_by(Meeting.created_at.desc()).paginate(
         page=page, per_page=page_size, error_out=False
@@ -215,6 +235,14 @@ def get_meeting(meeting_id):
                                    or minutes_writer.is_refining(meeting_id))
     except Exception:
         data['extract_pending'] = False
+    # 数据库后端 v2：参会人（说话人）与结构化要点（决定/要求）
+    data['speakers'] = [s.to_dict() for s in
+                        MeetingSpeaker.query.filter_by(meeting_id=meeting_id)
+                        .order_by(MeetingSpeaker.first_start.asc().nulls_last()).all()]
+    data['items'] = [i.to_dict() for i in
+                     StructuredItem.query.filter_by(meeting_id=meeting_id)
+                     .order_by(StructuredItem.item_type.asc(),
+                               StructuredItem.sort_order.asc()).all()]
 
     return jsonify({'code': 200, 'data': data})
 
@@ -236,6 +264,12 @@ def create_meeting():
     meeting_title = (request.form.get('meeting_title') or '未命名会议').strip()
     enable_diarization = parse_bool(request.form.get('enable_diarization'), default=True)
     enable_compliance = parse_bool(request.form.get('enable_compliance'), default=True)
+    department_id = request.form.get('department_id', type=int)
+    room_id = request.form.get('room_id', type=int)
+    if department_id is not None and db.session.get(Department, department_id) is None:
+        return jsonify({'code': 400, 'message': '所选部门不存在'}), 400
+    if room_id is not None and db.session.get(MeetingRoom, room_id) is None:
+        return jsonify({'code': 400, 'message': '所选会议室不存在'}), 400
 
     file_ext = audio_file.filename.rsplit('.', 1)[1].lower()
     file_id = str(uuid.uuid4())
@@ -257,6 +291,11 @@ def create_meeting():
         date=datetime.now(),
         status='processing',
         audio_path=original_path,
+        department_id=department_id,
+        room_id=room_id,
+        location=(request.form.get('location') or '').strip() or None,
+        host=(request.form.get('host') or '').strip() or None,
+        recorder=(request.form.get('recorder') or '').strip() or None,
     )
     db.session.add(meeting)
     db.session.commit()
@@ -544,6 +583,13 @@ def _process_meeting_async(meeting_id, audio_path, enable_diarization, enable_co
             meeting.status = 'finished'
             db.session.commit()
 
+            # 数据库后端 v2：把说话人 / 要点 / 风险明细同步到结构化子表
+            try:
+                db_sync.sync_meeting_children(meeting, commit=True)
+            except Exception as exc:
+                db.session.rollback()
+                print(f'Meeting {meeting_id}: 同步结构化子表失败（不影响主结果）: {exc}')
+
             # 会议文档（会议纪要 / 会议记录概要）：这里不走 save_meeting，
             # 需要在分析完成后显式生成，失败不影响入库结果
             try:
@@ -606,7 +652,8 @@ def _process_meeting_async(meeting_id, audio_path, enable_diarization, enable_co
                     print(f'Meeting {meeting_id}: 生成失败纪要失败: {doc_exc}')
 
 
-def _enqueue_meeting_analysis(meeting_id, audio_path, enable_diarization=True, enable_compliance=True):
+def _enqueue_meeting_analysis(meeting_id, audio_path, enable_diarization=True,
+                              enable_compliance=True, job_type='analysis'):
     """把一场会议的分析放到底层 FIFO 队列（上传分析 / 重新分析共用）。
 
     排队期间进度显示「排队中，前方还有 N 场，轮到后自动开始」；真正开始时由
@@ -637,6 +684,10 @@ def _enqueue_meeting_analysis(meeting_id, audio_path, enable_diarization=True, e
     def _on_start():
         analysis_progress[meeting_id] = {'progress': 1, 'message': '开始分析...'}
         try:
+            db_sync.set_job_status(meeting_id, 'running', progress=1, message='开始分析')
+        except Exception:
+            pass
+        try:
             socketio.emit('analysis_progress', {
                 'meeting_id': meeting_id, 'progress': 1, 'message': '开始分析...',
             })
@@ -644,7 +695,21 @@ def _enqueue_meeting_analysis(meeting_id, audio_path, enable_diarization=True, e
             pass
 
     def _job():
+        try:
+            db_sync.set_job_status(meeting_id, 'running', message='开始分析')
+        except Exception:
+            pass
         _process_meeting_async(meeting_id, audio_path, enable_diarization, enable_compliance)
+        try:
+            with app.app_context():
+                finished = db.session.get(Meeting, meeting_id)
+                if finished is not None and finished.status == 'finished':
+                    db_sync.set_job_status(meeting_id, 'done', progress=100,
+                                           message='分析完成')
+                else:
+                    db_sync.set_job_status(meeting_id, 'failed', message='分析失败')
+        except Exception as exc:
+            print(f'Meeting {meeting_id}: 更新任务流水状态失败: {exc}')
 
     info = analysis_queue.submit(
         key, _job, label=f'meeting-{meeting_id}', on_wait=_on_wait, on_start=_on_start)
@@ -652,6 +717,17 @@ def _enqueue_meeting_analysis(meeting_id, audio_path, enable_diarization=True, e
         _on_wait(info['ahead'], info['position'], 0)
     elif info.get('state') == 'duplicate':
         print(f'Meeting {meeting_id}: 已在分析队列中，忽略重复提交')
+    if info.get('state') != 'duplicate':
+        try:
+            from flask import has_app_context
+
+            if has_app_context():
+                db_sync.create_analysis_job(meeting_id, job_type)
+            else:
+                with app.app_context():
+                    db_sync.create_analysis_job(meeting_id, job_type)
+        except Exception as exc:
+            print(f'Meeting {meeting_id}: 创建任务流水失败（不影响分析）: {exc}')
     return info
 
 
@@ -944,7 +1020,50 @@ def update_meeting(meeting_id):
         # 改了要点或负责人，之前的人工确认就作废了，需要重新确认
         meeting.minutes_confirmed_at = None
 
+    # 数据库后端 v2：部门 / 会议室 / 实到人数
+    for field in ('department_id', 'room_id'):
+        if field in data:
+            raw = data.get(field)
+            if raw in (None, ''):
+                setattr(meeting, field, None)
+            else:
+                try:
+                    value = int(raw)
+                except (TypeError, ValueError):
+                    return jsonify({'code': 400, 'message': f'{field} 必须是数字'}), 400
+                model = Department if field == 'department_id' else MeetingRoom
+                if db.session.get(model, value) is None:
+                    return jsonify({'code': 400, 'message': '所选部门或会议室不存在'}), 400
+                setattr(meeting, field, value)
+    if 'attendance_count' in data:
+        raw = data.get('attendance_count')
+        if raw in (None, ''):
+            meeting.attendance_count = None
+        else:
+            try:
+                value = int(raw)
+            except (TypeError, ValueError):
+                return jsonify({'code': 400, 'message': '实到人数必须是数字'}), 400
+            if value < 0 or value > 1000:
+                return jsonify({'code': 400, 'message': '实到人数范围 0~1000'}), 400
+            meeting.attendance_count = value
+
     db.session.commit()
+
+    # 数据库后端 v2：会议变更 → 结构化子表（要点 / 说话人）与审计日志
+    try:
+        if minutes_changed or 'minutes_confirmed' in data:
+            db_sync.sync_meeting_items(meeting, commit=True)
+        if 'speaker_names' in data:
+            db_sync.sync_meeting_speakers(meeting, commit=True)
+    except Exception as exc:
+        db.session.rollback()
+        print(f'[数据库] 同步会议结构化子表失败: {exc}')
+    try:
+        db_sync.record_audit('update_meeting', 'meeting', meeting_id,
+                             {'fields': sorted(data.keys())})
+    except Exception:
+        pass
 
     # 纪要里包含这些信息，改了就要刷新文档（文档生成很轻，几毫秒）
     if (minutes_changed
@@ -1001,10 +1120,17 @@ def delete_meeting(meeting_id):
     meeting = Meeting.query.get_or_404(meeting_id)
 
     audio_path = meeting.audio_path
+    deleted_title = meeting.title
     Transcription.query.filter_by(meeting_id=meeting_id).delete()
     ComplianceReport.query.filter_by(meeting_id=meeting_id).delete()
+    db_sync.delete_meeting_children(meeting_id)
     db.session.delete(meeting)
     db.session.commit()
+    try:
+        db_sync.record_audit('delete_meeting', 'meeting', meeting_id,
+                             {'title': deleted_title})
+    except Exception:
+        pass
 
     # 数据库记录删除后再清理磁盘文件（原始音频 + 预处理产物）
     meeting_store.delete_meeting_files(type('M', (), {'audio_path': audio_path})())
@@ -1034,15 +1160,24 @@ def reanalyze_meeting(meeting_id):
 
     Transcription.query.filter_by(meeting_id=meeting_id).delete()
     ComplianceReport.query.filter_by(meeting_id=meeting_id).delete()
+    db_sync.delete_meeting_children(meeting_id)
     meeting.status = 'processing'
     meeting.total_score = None
     meeting.score_level = None
+    meeting.participant_count = None
+    meeting.attendance_count = None
     # 重新分析后说话人编号可能变化，旧的名字映射/人工确认作废
     meeting.speaker_names = None
     meeting.minutes_confirmed_at = None
     db.session.commit()
 
-    queue_info = _enqueue_meeting_analysis(meeting_id, audio_path, True, True)
+    queue_info = _enqueue_meeting_analysis(meeting_id, audio_path, True, True,
+                                           job_type='reanalyze')
+    try:
+        db_sync.record_audit('reanalyze_meeting', 'meeting', meeting_id,
+                             {'queued': queue_info.get('state')})
+    except Exception:
+        pass
     if queue_info.get('state') == 'duplicate':
         return jsonify({'code': 409, 'message': '该会议已在分析队列中，请等待完成'}), 409
     queued = queue_info.get('state') == 'queued' and queue_info.get('ahead', 0) > 0
@@ -1757,6 +1892,26 @@ def get_periodic_report():
         return jsonify({'code': 404, 'message': '暂无会议数据'}), 404
 
     html_report = generate_report_html('periodic', report)
+    # 数据库后端 v2：周期报表落库存档（同一周期再次生成则覆盖）
+    try:
+        stats = dict(report.get('statistics') or {})
+        stats['time_range'] = report.get('time_range')
+        rows = report.get('period_data') or []
+        if len(rows) == 1:
+            label = rows[0].get('label') or ''
+        else:
+            time_range = report.get('time_range') or {}
+            label = f"{time_range.get('start', '')}~{time_range.get('end', '')}"
+        title = f"{report.get('period_label', '')} {label}".strip()
+        try:
+            user = _auth_current_user()
+            created_by = user.username if user is not None else ''
+        except Exception:
+            created_by = ''
+        db_sync.archive_periodic_report(period, label, title, stats, html_report,
+                                        created_by=created_by)
+    except Exception as exc:
+        print(f'[数据库] 周期报表存档失败（不影响返回）: {exc}')
     return html_report, 200, {'Content-Type': 'text/html; charset=utf-8'}
 
 @app.route('/api/meeting-status')
@@ -1986,7 +2141,27 @@ with app.app_context():
 
     db.create_all()
     # 老数据库不会因 create_all 获得新列，这里补齐（幂等）
-    meeting_store.ensure_schema()
+    try:
+        migrations.run_migrations()
+    except Exception as exc:
+        print(f'[数据库] 迁移失败（回退到旧版补列）: {exc}')
+        meeting_store.ensure_schema()
+
+    # 数据库后端 v2：读取持久化的运行参数（并发上限默认值仍来自环境变量）
+    try:
+        import config as _config_module
+
+        saved_concurrent = db.session.get(SystemSetting, 'analysis_max_concurrent')
+        if saved_concurrent is not None and saved_concurrent.value not in (None, ''):
+            concurrent = max(1, min(16, int(saved_concurrent.value)))
+            app.config['ANALYSIS_MAX_CONCURRENT'] = concurrent
+            analysis_queue.configure(concurrent)
+        saved_retention = db.session.get(SystemSetting, 'data_retention_days')
+        if saved_retention is not None and saved_retention.value not in (None, ''):
+            app.config['DATA_RETENTION_DAYS'] = max(0, int(saved_retention.value))
+            _config_module.DATA_RETENTION_DAYS = app.config['DATA_RETENTION_DAYS']
+    except Exception as exc:
+        print(f'[设置] 读取持久化设置失败（使用默认值）: {exc}')
 
     if not ScoreWeight.query.first():
         for name, value in app.config['SCORE_WEIGHTS'].items():
@@ -2128,6 +2303,29 @@ def main():
         startup_recovery.recover_interrupted_meetings(app)
     except Exception as exc:
         print(f'[启动恢复] 执行失败（不影响服务启动）: {exc}')
+
+    # 数据库后端 v2：按系统设置里的保存周期定期自动清理（默认关闭）
+    try:
+        from modules import data_retention
+
+        def _retention_loop():
+            time.sleep(30)
+            while True:
+                try:
+                    with app.app_context():
+                        days = int(app.config.get('DATA_RETENTION_DAYS', 0) or 0)
+                        if days > 0:
+                            summary = data_retention.prune_meetings(days=days, dry_run=False)
+                            if summary.get('removed'):
+                                print(f"[保留期] 已清理 {summary['removed']} 场超期会议"
+                                      f"（{days} 天）")
+                except Exception as exc:
+                    print(f'[保留期] 自动清理失败: {exc}')
+                time.sleep(6 * 3600)
+
+        threading.Thread(target=_retention_loop, daemon=True, name='retention-cleanup').start()
+    except Exception as exc:
+        print(f'[保留期] 启动自动清理线程失败: {exc}')
 
     preload_models_async()
 

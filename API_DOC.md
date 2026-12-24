@@ -847,14 +847,87 @@ GET /api/reports/periodic?period=day|week|month
 
 ---
 
+## 10. 数据库后端接口（v2，2026-12-24）
+
+> 鉴权：默认 `AUTH_REQUIRED=false`（全部接口免登录，与旧版一致）。设为 `true` 后，除
+> `GET /api/health` 与 `POST /api/auth/login` 外的 `/api/*` 都需要登录：
+> 请求头 `Authorization: Bearer <token>`，或登录时下发的 HttpOnly Cookie
+> `voice_reco_token`。未登录返回 401，权限不足返回 403。
+> 角色：`admin`（全部）/ `manager`（业务接口可写，用户管理仅 admin）/ `viewer`（只读）。
+> 分页参数统一 `page` / `page_size`，返回 `data / total / page / page_size`。
+
+### 10.1 认证
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST | `/api/auth/login` | 请求体 `{"username","password"}`；成功返回 `token`、`expires_at`、`user`、`auth_required`，并写入 Cookie；账号停用返回 403 |
+| POST | `/api/auth/logout` | 吊销当前 token 并清 Cookie |
+| GET | `/api/auth/me` | 返回登录状态、当前用户（未登录为 null）与可选角色 |
+| POST | `/api/auth/change-password` | `{"old_password","new_password"}`；改密后其它设备的会话全部失效 |
+
+### 10.2 用户与组织（需要 admin，查看类除外）
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET/POST | `/api/users` | 用户列表（`keyword`、`role` 筛选）/ 新建用户（`username` 3~32 位字母数字下划线点短横线、密码≥6 位、`role`、`display_name`、`department_id`、`is_active`）；重名 409 |
+| PUT/DELETE | `/api/users/<id>` | 修改显示名 / 角色 / 部门 / 启用状态 / 密码；不能停用自己、不能降级或删除最后一个启用中的 admin（400） |
+| GET/POST | `/api/departments` | 部门列表（含 `meeting_count`）/ 新建（`name` 唯一） |
+| PUT/DELETE | `/api/departments/<id>` | 修改 / 删除；部门下还有会议时返回 409 |
+| GET/POST | `/api/rooms` | 会议室列表 / 新建（`name`、`location`、`department_id`、`capacity`） |
+| PUT/DELETE | `/api/rooms/<id>` | 修改 / 删除 |
+
+### 10.3 会议说话人 / 结构化要点 / 风险
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/meetings/<id>/speakers` | 该场会议发言统计：`label`、`display_name`、`talk_seconds`、`segment_count`、`is_present`、`participant_count`（应到）、`attendance_count`（实到，可空） |
+| PUT | `/api/meetings/<id>/speakers` | 改名 / 标记实到 / 填人数：`{"speakers":[{"label","display_name","is_present"}],"ignored_labels":["SPEAKER_02"],"participant_count":8,"attendance_count":6}`；`participant_count`、`attendance_count` 需为 0~1000 整数 |
+| GET/POST | `/api/meetings/<id>/items` | 该场会议决定 / 行动项列表 / 新增一条（`item_type`: `decision`/`action`，可带 `content`、`owner`、`deadline`、`evidence_time`、`evidence_text`；`source=manual`，状态待确认） |
+| GET | `/api/items` | 跨会议查询要点：`type`（decision/action）、`owner`、`status`、`department_id`、`meeting_id`、`keyword` 等筛选 |
+| PUT/DELETE | `/api/items/<id>` | 编辑内容 / 负责人 / 截止时间 / 状态（`confirmed` 置为已确认，`pending` 取消确认）；写回 `meeting.decisions` / `meeting.action_items` 并记录 `human_edited`；删除同理 |
+| GET | `/api/meetings/<id>/risks` | 该场会议风险与提醒列表（`keyword`、`category`、`severity`、`start_time`、`end_time`、`advisory`、`evidence_text`） |
+| GET | `/api/risks` | 跨会议查询风险：`keyword`、`severity`、`advisory`、`department_id`、日期范围、`meeting_id` 等筛选 |
+
+### 10.4 设置 / 任务流水 / 审计 / 报表存档
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/settings` | 当前设置：`data_retention_days`（0=永久）、`analysis_max_concurrent` 等 |
+| PUT | `/api/settings` | `{"settings":{"data_retention_days":30,"analysis_max_concurrent":1}}`；修改后同步刷新内存配置（保留天数下次清理生效、并发数下次启动生效）；非法值（负数、非数字）400 |
+| GET | `/api/jobs` | 分析任务流水（`meeting_id`、`status`、`progress`、`started_at`、`finished_at`、`meeting_title`） |
+| GET | `/api/audit-logs` | 审计日志（`action`、`entity_type`、`entity_id`、`actor_id`、`detail`、`created_at`），支持 `action`、`entity_type` 等筛选 |
+| GET | `/api/reports/periodic/saved` | 已存档的日报 / 周报 / 月报列表 |
+| GET | `/api/reports/periodic/saved/<id>` | 取回存档内容（含 HTML） |
+| DELETE | `/api/reports/periodic/saved/<id>` | 删除存档 |
+| GET | `/api/analysis-queue` | 分析队列实时快照（运行中 / 排队列表与位置） |
+
+**会议列表新增筛选**：`GET /api/meetings` 新增 `department_id`、`room_id`（可与原 `status`、
+`min_score`、`max_score`、`start_date`、`end_date`、`keyword`、`page`、`page_size` 组合）；
+`PUT /api/meetings/<id>` 可修改 `department_id`、`room_id`、`attendance_count`；
+`POST /api/meetings/<id>/reanalyze` 以任务队列方式重新分析（清空旧说话人 / 要点 / 风险子表后重建）。
+
+**用户管理命令行**（首次开启 `AUTH_REQUIRED=true` 之前需先建管理员）：
+
+```
+python manage_users.py create-admin admin 你的密码 [--display-name 管理员] [--dept 技术部]
+python manage_users.py reset-password admin 新密码
+python manage_users.py list
+```
+
+---
+
 ## 错误码
 
 | 错误码 | HTTP | 说明 |
 | --- | --- | --- |
 | 200 | 200 | 成功 |
 | 400 | 400 | 请求参数错误（缺参数、格式不支持、Base64 非法、日期格式错误） |
+| 401 | 401 | 未登录、token 无效或过期、用户名或密码错误 |
+| 403 | 403 | 角色权限不足，或账号已停用 |
 | 404 | 404 | 资源不存在（会议/知识库条目/合规报告） |
+| 409 | 409 | 冲突：用户名重复、部门下仍有会议等 |
 | 413 | 413 | 上传文件超过 `MAX_CONTENT_LENGTH`（默认 256MB） |
+| 429 | 429 | 分析队列已满（等待中的任务达到上限） |
 | 500 | 500 | 服务内部错误，详见服务器日志 |
 
 ---

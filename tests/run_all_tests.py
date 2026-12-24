@@ -212,7 +212,8 @@ def main():
     else:
         env['ENABLE_TEXT_MODELS'] = 'true'
 
-    plans = [('test_task_queue.py', 300), ('test_minutes_quality.py', 300), ('test_data_retention.py', 300),
+    plans = [('test_database_backend.py', 300),
+    ('test_task_queue.py', 300), ('test_minutes_quality.py', 300), ('test_data_retention.py', 300),
     ('test_periodic_report.py', 300), ('test_topic_drift.py', 300),
     ('test_score_stability.py', 300),
     ('test_realtime_streaming.py', 300),

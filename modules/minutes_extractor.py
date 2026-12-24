@@ -739,6 +739,12 @@ def run_extraction(meeting_id, use_model=True):
             stored = minutes_writer.write_documents(
                 meeting, segments, compliance=_compliance_payload(meeting_id))
             meeting.documents_dir = stored['directory']
+            try:
+                from modules import db_sync
+
+                db_sync.sync_meeting_items(meeting, commit=False)
+            except Exception as exc:
+                print(f'[纪要抽取] 同步结构化要点失败（不影响主流程）: {exc}')
             db.session.commit()
             print(f'[纪要抽取] 会议 {meeting_id} 决定 {counts["decisions"]["total"]} 条（新增 {counts["decisions"]["added"]}）'
                   f' / 要求 {counts["actions"]["total"]} 条（新增 {counts["actions"]["added"]}）'

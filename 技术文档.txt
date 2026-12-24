@@ -1653,3 +1653,79 @@
       88/88；py_compile、内联 JS node --check 通过；tests/run_all_tests.py 默认计划 23 个文件；
       文档：README / API_DOC / 部署说明 / 技术文档 / 功能检验报告 同步。
     - 未做（留给下一步）：换更大模型（用户要求先解决这四件事再考虑）；说话人边界仍无人工真值评测。
+
+11.20 数据库后端 v2：结构化表、迁移、账号权限与队列设置（2026-12-24）
+    - 目标：把只会按 JSON 字段存的东西拆成可查询、可修改、可统计的正规表，并补上部门 /
+      会议室 / 账号 / 审计 / 任务流水 / 报表存档 / 系统设置 / 自动清理。
+    - models.py 新增（新建表，不破坏旧表）：
+      * Department（name 唯一, manager, description, created_at）与 MeetingRoom（name,
+        location, department_id, capacity, created_at）；
+      * Meeting 新增 department_id（外键 department.id）、room_id（外键 meeting_room.id）、
+        participant_count（应到人数）、attendance_count（实到人数）；
+      * MeetingSpeaker（meeting_id, label, display_name, is_present, talk_seconds,
+        segment_count, ignored, created_at/updated_at，唯一约束 meeting+label）；
+      * StructuredItem（meeting_id, item_type=decision/action, content, owner, deadline,
+        evidence_time, evidence_text, status=pending/confirmed, source=qwen/manual/speaker,
+        human_edited, created_at/updated_at）；时间字段统一叫 evidence_time；
+      * ComplianceRisk（meeting_id, keyword, category, severity, start_time, end_time,
+        evidence_text, advisory, created_at）；
+      * AnalysisJob（meeting_id, job_type, status, progress, message, queue_position,
+        created_at/started_at/finished_at）；
+      * AppUser（username 唯一, password_hash, display_name, role=viewer/manager/admin,
+        is_active, department_id, last_login_at）、UserSession（user_id, token_hash,
+        expires_at, revoked_at, ip, user_agent）；
+      * AuditLog（actor_id, action, entity_type, entity_id, detail, created_at）、
+        PeriodicReport（period, period_label, title, stats_json, html, created_at,
+        created_by）；
+      * SystemSetting（key 唯一, value），默认 key：data_retention_days、
+        analysis_max_concurrent；SchemaMigration（version 唯一, name, applied_at）。
+    - 迁移模块 modules/migrations.py：MIGRATIONS 列表版本 1~6，run_migrations(verbose=True)
+      逐条执行并写入 schema_migration，已有版本跳过，失败记录到返回 dict 的 failed；
+      v1 给旧 meeting 表补 4 列（ALTER TABLE/PRAGMA）；v2 建部门/会议室；v3~v5 条
+      （每场会议的 speakers / decisions+action_items / risk_time_markers）幂等回填到新子表，
+      已有子表行不重复回填；v6 写入默认设置；app.py 初始化时
+      meeting_store.ensure_schema() → migrations.run_migrations()，启动后读 SystemSetting
+      覆盖 Config.DATA_RETENTION_DAYS / ANALYSIS_MAX_CONCURRENT 并 configure 队列。
+      生产库副本实测：106 会议 → 152 说话人、39 要点、106 风险、2 设置；二次运行全跳过。
+    - 同步层 modules/db_sync.py：symc/sync_meeting_speakers(meeting) 从 Transcription
+      说话人统计 talk_seconds/segment_count；sync_meeting_items(meeting, commit=False) 把
+      decisions/action_items 同步成 StructuredItem（保护 source=manual 或 human_edited 的
+      行）；sync_meeting_risks(meeting) 从 compliance_report.risk_time_markers 同步
+      ComplianceRisk（category/severity/advisory/起止时间）；record_audit(action, entity_type,
+      entity_id, detail=None, user=None)；archive_periodic_report(...) upsert 按 period+label；
+      delete_meeting_children(meeting_id) 级联删除 4 张子表 + AnalysisJob；create_analysis_job /
+      set_job_status(job, status, progress, message) 维护任务流水。
+    - 权限 modules/auth.py：ROLE_LEVEL {viewer:1, manager:2, admin:3}；TOKEN_COOKIE=
+      'voice_reco_token'；AUTH_REQUIRED=false 时全部放行（auth_enabled() False）；true 时
+      before_request 拦截 /api/*（白名单 /api/health、/api/auth/login），支持
+      Authorization: Bearer 或 Cookie，validate_token 查 UserSession（revoked/过期无效）；
+      hash_password PBKDF2（pbkdf2:sha256 加盐，verify_password 用 check_password_hash）；
+      create_session 只存 token 的 sha256 摘要，默认 TTL=AUTH_SESSION_HOURS(12h)；
+      revoke_token / revoke_user_sessions(keep_token=) / revoke；require_roles(*roles) 装饰器
+      (g.user, 403)；extract_token() 读 Bearer 头或 Cookie。
+    - 新接口 modules/db_api.py（Blueprint db_bp）：/api/auth/login|logout|me|change-password；
+      /api/users GET/POST/PUT/DELETE（admin）；/api/departments、/api/rooms GET/POST/PUT/DELETE；
+      /api/meetings/<id>/speakers GET/PUT；/api/meetings/<id>/items GET/POST；
+      /api/items GET/PUT/DELETE（跨会议筛选 owner/status/department_id/keyword 等）；
+      /api/meetings/<id>/risks GET；/api/risks GET（keyword/severity/advisory/date 等）；
+      /api/settings GET/PUT（PUT 同步 current_app.config 与队列）；/api/jobs GET；
+      /api/audit-logs GET；/api/reports/periodic/saved GET/<id> GET/DELETE；
+      分页统一 page/page_size；业务写接口 manager/admin 可写、viewer 只读；
+      要点编辑/确认/删除会回写 meeting.decisions/action_items 并记 human_edited；
+      用户保护：不能停用自己、不能降级/删除最后一个管理员；部门有会议禁删 409。
+    - app.py 原有接口补强：GET /api/meetings 支持 department_id、room_id（叠加原状态/分数/
+      日期/关键词分页）；PUT /api/meetings/<id> 支持改 部门/会议室/实到人数 并同步子表与审计；
+      DELETE 会议先删子表；POST /api/meetings/<id>/reanalyze 走统一队列 job_type=reanalyze；
+      GET /api/reports/periodic 归档到 periodic_report；POST 流程完成时 sync 子表+job。
+    - 自动清理：app.py main() 启动后台线程 'retention-cleanup'（启动等 30s，每 6h 检查），
+      从当前配置读 DATA_RETENTION_DAYS，>0 调 data_retention.prune_meetings(days=days,
+      dry_run=False)；prune 删除会议时先 db_sync.delete_meeting_children。
+    - 运维 CLI：manage_users.py（create-admin / reset-password / list），必须在项目根目录、
+      与 app.py 同一 DATABASE_URL 下执行。
+    - 测试 tests/test_database_backend.py 97/97：新建 11 张子表与新列、迁移幂等、部门/会议室
+      CRUD 与会议筛选、说话人统计/改名/实到/应到校验、要点新建/编辑/确认/筛选/回写 JSON、
+      风险同步与筛选、设置读写与保留天数、用户/鉴权/角色/停用/最后管理员保护、任务流水、
+      周期报表存档、审计、级联清理、密码哈希与会话摘要；回归 test_data_retention 10/10、
+      test_periodic_report 12/12；tests/run_all_tests.py 计划加入该文件（共 24 个）。
+    - 文档：README、API_DOC（新增第 10 节与 401/403/409/429）、部署说明（六点六与升级说明）、
+      技术文档、功能检验报告同步。
