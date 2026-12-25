@@ -1022,7 +1022,7 @@ bge-small-zh-v1.5 句向量余弦相似度；与关键词命中（权重 10 分�
 69. **长会议分章要点模型改写 + 否定词极性核对（2026-12-25）**：
     - 需求：用户 m07411「按你建议来」——旧版「二、会议内容」要点是硬截 72 字原句（半句话、
       串场句、口语和 ASR 错字）；改为按章让 Qwen 改写并核原文，先备份
-      （backup\voice-reco_backup_20261225_1423.zip + meeting_analysis_20261225_1423.db + tag
+      （backup\voice-reco_backup_20261225_1426.zip + meeting_analysis_20261225_1426.db + tag
       backup-before-outline-rewrite-20261225）。
     - 新增 modules/outline_rewriter.py：rewrite_chapters 逐章提示模型输出 2~4 条要点 + evidence
       原文摘录；_parse_points_json 容错（模型偶发漏键名引号、围栏、尾逗号、中文引号）；
