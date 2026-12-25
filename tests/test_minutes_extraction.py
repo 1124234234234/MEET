@@ -299,6 +299,21 @@ def test_real_meeting_rejects_reports_and_qa():
            and minutes_extractor._looks_like_action_sentence('我明天提交报告。')
            and not minutes_extractor._looks_like_action_sentence('我们也在积极的推进，争取尽快完成。'))
 
+    # 第三轮（116 场国新办发布会实跑）：把“奠定了坚实的基础”里的“定了”当成拍板，
+    # 把过去时政策陈述当成会议决定。
+    round3 = ('二零二四年，中国出台了官法当最惠国待遇、贸易救济措施等世贸规则等有条规定'
+              '提升为法律定中国关税，以世贸规则同盟共振，为高水开放奠定了坚实的基础。')
+    record('“奠定了”里的“定了”不算拍板；过去时政策陈述不算会议决定',
+           not minutes_extractor._looks_like_decision_sentence(round3)
+           and not minutes_extractor._looks_like_action_sentence(round3))
+    record('“规定了/未同意/未批准”不算决定；“会议定了/同意/批准”仍算',
+           not minutes_extractor._looks_like_decision_sentence('新规规定了报销标准。')
+           and not minutes_extractor._looks_like_decision_sentence('对方未同意这个方案。')
+           and not minutes_extractor._looks_like_decision_sentence('该事项尚未批准。')
+           and minutes_extractor._looks_like_decision_sentence('会议定了，就这么办。')
+           and minutes_extractor._looks_like_decision_sentence('会议同意按新方案执行。')
+           and minutes_extractor._looks_like_decision_sentence('会议批准了预算调整。'))
+
 
 # ------------------------------------------------------------------ 4. 合并保护
 

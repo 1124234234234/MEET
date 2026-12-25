@@ -927,3 +927,36 @@ bge-small-zh-v1.5 句向量余弦相似度；与关键词命中（权重 10 分�
       均不含“会议决定”“会议要求”。第三次整场重跑：changed=false、dropped=18、
       decisions 0、actions 0，库内 structured_item=0，文档保持干净。
     - 文档：README 第 441 节（语义门、同一小句、实测）、API_DOC 3.9、技术文档 11.14、本报告 #64。
+
+65. **政府发布会长会议 73 分钟实测 + 语义门第三次收紧（“奠定了”不是“定了”）（2026-12-25）**：
+    - 需求：用户要“再找一个那种政府单位开会的长会议音频生成让我看看”。选用 B 站国新办
+      “介绍中国加入世贸组织 25 周年”新闻发布会（av117761879706396 / BV1ATCJzpEVk，
+      73:00，有效语音 57:58），下载到 `tests/private_audio/long_session/gov_scio_wto25_
+      20261210.m4a`（20,818,193B，真实音频不入库/不进部署包），上传为会议 116
+      （host 国务院新闻办公室，location 北京）。
+    - 主流程：12:09 开始 → 12:17:35 finished，总耗时 504.5s（ASR 约 4.5 分钟、
+      说话人分离 171s）；转写 398 段、duration=3478s；说话人 2 人
+      （SPEAKER_00 138 句 1048.75s、SPEAKER_01 260 句 2036.62s）。合规评分 40.0
+      （要点模板“项目例会要点”与内容相关性 0.44<0.5 未套用，本地知识库是保险/内部会议
+      口径，本场评分不代表发布会质量）；会议议题显示通用标签“工作汇报/项目讨论/市场营销/
+      合规审查/客户服务”，不贴合；ASR 专有名词错误多（如“五周年”应为 25 周年）。
+    - 后台摘要（证据式）：3 句通过、丢弃 0、引用原文 260 字，摘要仍带 ASR 错字。
+      纪要改写 12/12 条通过。要点抽取后台约 18 分钟（8 块），原来 2 条规则垃圾被替换，
+      只抽出 1 条“决定”：内容“…为高水开放奠定了坚实的基础”，source=SPEAKER_00、
+      evidence_time=1624.3、structured_item id=10。根因：`_DECISION_CUE` 裸的「定了」
+      命中了「奠定了」；回放 `_looks_like_decision_sentence` True、`_looks_like_action_
+      sentence` False。
+    - 修复（modules/minutes_extractor.py）：`定了` 加 `(?<![奠规制约固])`；
+      `定下来/定好/定一下` 加 `(?<![规制约])`；`批准` 加 `(?<![未不待])`；
+      `同意` 加 `(?<![未不])`。tests/test_minutes_extraction.py [3.1] 新增 round3 断言：
+      116 真实依据句决定/要求双 False；“新规规定了…”“对方未同意…”“该事项尚未批准…”
+      决定 False；“会议定了…”“会议同意…”“会议批准了…”决定 True。运行 98/98 通过、exit=0。
+    - 数据修复：备份 `backup/voice-reco_backup_20261225_1252.zip`（git archive HEAD，
+      675,293B）、`backup/meeting_analysis_20261225_1252.db`、`backup/meeting116_items_
+      before_cue_fix_20261225.json`、tag `backup-before-decision-cue-fix-20261225` 后，
+      用新语义门过滤 116 已存条目：decisions 1→0、actions 0→0，`db_sync.sync_meeting_
+      items` 后 structured_item=0（115 场仍 0），minutes_confirmed_at 仍空；用 398 条转写
+      和原合规报告重写文档，纪要按“客户沟通纪要”模板输出（沟通时间/地点/主持人/参会人员、
+      一、沟通内容），不再含“会议决定/会议要求”。服务重启加载新代码后待接口复验。
+    - 文档：README 第 441 节（“奠定了”第三次收紧 + 116 场实测段）、API_DOC 3.9、
+      技术文档 11.14、本报告 #64/#65。

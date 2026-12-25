@@ -1857,3 +1857,32 @@
       第三次整场重跑 run_extraction：changed=false、dropped=18、decisions 0、actions 0，
       库内 structured_item=0，文档保持干净。
     - 文档：README 第 441 节更新语义门/同一小句/实测、API_DOC 3.9、本报告 #64、技术文档 11.14。
+
+    - 第三次收紧（2026-12-25，政府发布会 116 场实测）：按用户要求再找一场政府单位的
+      长会议音频（B 站国新办"介绍中国加入世贸组织25周年"发布会 BV1ATCJzpEVk，73:00，
+      有效语音 57:58）上传分析（会议 116）。整场耗时 504.5 秒、转写 398 句；后台要点
+      抽取 8 块约 18 分钟，只抽出 1 条"决定"：
+      "二零二四年，中国出台了官法当最惠国待遇、贸易救济措施等世贸规则等有条规定提升
+      为法律定中国关税，以世贸规则同盟共振，为高水开放奠定了坚实的基础"（evidence_time
+      1624.3，说话人 SPEAKER_00）。回放：_looks_like_decision_sentence 为 True 只因
+      _DECISION_CUE 里裸的「定了」命中了「奠定了」；_looks_like_action_sentence 为 False。
+      修法（modules/minutes_extractor.py _DECISION_CUE）：`定了` 前加 (?<![奠规制约固])、
+      `定下来/定好/定一下` 前加 (?<![规制约])；`批准` 前加 (?<![未不待])；`同意` 前加
+      (?<![未不])。测试 tests/test_minutes_extraction.py [3.1] 加 round3：
+      "…奠定了坚实的基础。" 决定/要求均须 False；"新规规定了报销标准。""对方未同意这个
+      方案。""该事项尚未批准。" 决定 False；"会议定了，就这么办。""会议同意按新方案执行。"
+      "会议批准了预算调整。" 决定 True。运行 98/98 通过、exit=0。
+      备份 backup/voice-reco_backup_20261225_1252.zip（git archive HEAD，675,293B）、
+      backup/meeting_analysis_20261225_1252.db、backup/meeting116_items_before_cue_fix_
+      20261225.json、tag backup-before-decision-cue-fix-20261225 后，用临时脚本
+      _tmp_filter_116.py 按新语义门过滤已存条目：decisions 1→0、actions 0→0，
+      db_sync.sync_meeting_items 后 structured_item 116 场=0 条（115 场仍为 0），
+      minutes_confirmed_at 保持空；用 398 条转写 + 原合规报告重写四份文档，
+      会议纪要.md 不含"会议决定/会议要求"（客户沟通纪要模板：沟通时间/地点/主持人/
+      参会人员/一、沟通内容）。该场是政府新闻发布会，本无会议决定与要求，
+      误抽是模型把过去时政策陈述当成拍板，与 115 场业绩说明会同属"本无决议"类。
+    - 同一场实测暴露的非抽取短板（记入 README 相应段落，待后续解决）：说话人只分出
+      2 人（实际主持人+多位发布人+记者）；合规评分 40 分因知识库是保险/内部会议口径，
+      要点模板相关性 0.44<0.5 未套用；会议议题为通用标签；ASR 专有名词错字多。
+    - 文档：README 第 441 节追加"奠定了"第三次收紧与 116 场实测段、API_DOC 3.9 同步、
+      本报告 #65、技术文档 11.14 本段。
