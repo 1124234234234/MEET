@@ -223,7 +223,8 @@ def main():
 
     plans = [('test_p0_fixes.py', 300), ('test_minutes_outline.py', 300),
     ('test_outline_rewriter.py', 300),
-    ('test_asr_postprocess.py', 300), ('test_scenario_compliance.py', 300),
+    ('test_asr_postprocess.py', 300), ('test_asr_engine_selection.py', 300),
+    ('test_scenario_compliance.py', 300),
     ('test_database_backend.py', 300),
     ('test_task_queue.py', 300), ('test_minutes_quality.py', 300), ('test_data_retention.py', 300),
     ('test_periodic_report.py', 300), ('test_topic_drift.py', 300),

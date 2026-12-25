@@ -70,8 +70,12 @@ def find_local_model(*keywords, root=None):
 
 def funasr_model_paths():
     """返回本地 FunASR 模型路径字典，缺失的键为 None。"""
+    # 识别模型优先用 SeACo-Paraformer（支持热词上下文加权）：标准 paraformer-large
+    # 虽然接受 hotword 参数但模型内部不使用，热词等于没加；SeACo 是同一规模的
+    # paraformer-large + 热词偏置，装了 SeACo 就优先用它，没装回退原模型。
     return {
-        'asr': find_local_model('paraformer', root=FUNASR_DIR),
+        'asr': (find_local_model('seaco', root=FUNASR_DIR)
+                or find_local_model('paraformer', root=FUNASR_DIR)),
         'vad': find_local_model('vad', root=FUNASR_DIR),
         'punc': find_local_model('punc', root=FUNASR_DIR),
     }

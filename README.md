@@ -17,7 +17,7 @@
 | --- | --- | --- |
 | 1. 音频预处理 | 谱减降噪、80–7000Hz 带通、MMSE 语音增强、响度归一化 | `modules/audio_preprocessor.py` |
 | 2. 语音分段 | FunASR fsmn-VAD 细粒度分段，输出精确语音区间 | `modules/asr_engine.py` |
-| 3. 语音识别 | paraformer-large 识别 + ct-punc 标点恢复，支持热词增强 | `modules/asr_engine.py` |
+| 3. 语音识别 | paraformer-large / SeACo-Paraformer（优先，热词生效）识别 + ct-punc 标点恢复 | `modules/asr_engine.py` |
 | 4. 说话人分离 | CAM++ 声纹嵌入 + 余弦距离凝聚聚类，自动估计人数（长音频自适应窗口预算） | `modules/speaker_diarization.py` |
 | 5. 文本分析 | 关键词、主题、摘要、情绪、待办事项、决议结论 | `modules/text_analyzer.py` |
 | 6. 合规比对 | 语义相似度 + 必传要点覆盖 + 风险识别 → 0-100 评分 | `modules/compliance_checker.py` |
@@ -32,7 +32,7 @@
 
 **FunASR 是主引擎（推荐，默认使用）**
 
-- 本地模型位于 `models/funasr/`：paraformer-large（识别）+ fsmn-vad（分段）+ ct-punc（标点）
+- 本地模型位于 `models/funasr/`：paraformer-large 或 SeACo-Paraformer（识别；`models/funasr/` 下放了 SeACo 模型目录时自动优先用 SeACo，热词偏置才真正生效）+ fsmn-vad（分段）+ ct-punc（标点）
 - **CPU 上实时率约 0.09**，比 Whisper medium 快一个数量级
 - **自带标点恢复模型**，不再用正则去猜标点
 - 支持**热词增强**（`hotword`）：热词表 = 配置里的行业词汇（`Config.ASR_HOTWORDS`）
@@ -584,7 +584,7 @@ python reanalyze_minutes.py --dry-run         # 先看会变多少，不写库
 - 前端：文档预览打开期间每 6 秒查一次 `/api/meetings/<id>` 的 `summary_pending` /
   `extract_pending`，摘要/要点抽取都结束后自动重开预览；页面等待「要点抽取中」的上限放宽到 40 分钟；
 - 新增 `tests/test_outline_rewriter.py`（51 项：伪模型 + 4 条真实极性样例 + 2 个后台并发写文档
-  回归，不加载 Qwen）；全量测试 30 个文件。
+  回归，不加载 Qwen）；全量测试 31 个文件。
 - 实测会议 116（73 分钟发布会，6 章；2026-12-25 重分析后，CPU 分章改写约 22.7 分钟 = 1360.8 秒）：
   **3 章改写通过**（「发布会开场」1 条、「开放与市场」1 条、「外贸与世贸组织」2 条，如
   「中国出口经营权管理经历了审批制到备案登记的转变，自动获得经营资质……」），其余 3 章
@@ -684,7 +684,7 @@ python reanalyze_minutes.py --dry-run         # 先看会变多少，不写库
 ## 八、测试
 
 ```bash
-python tests/run_all_tests.py                  # 全部测试（30 个文件，约 15 分钟）
+python tests/run_all_tests.py                  # 全部测试（31 个文件，约 15 分钟）
 python tests/run_all_tests.py --with-text-models  # 连大模型摘要一起测（更吃内存）
 python tests/run_all_tests.py --quick          # 只跑语音链路与实时转写
 python tests/test_minutes_quality.py           # 纪要结构/待办/决议/数字校验（不加载模型）
@@ -876,7 +876,7 @@ python tests/make_ground_truth_audio.py        # 重新生成带标注的测试�
 - **数据保留与报表存档**：生成日报 / 周报 / 月报时会把统计与 HTML 存入 `periodic_report`，
   可在 `/api/reports/periodic/saved` 查看与重新下载。
 - 新测试 `tests/test_database_backend.py`（97 项）覆盖迁移 / 部门 / 会议室 / 说话人 /
-  要点 / 风险 / 设置 / 账号与鉴权 / 任务流水 / 审计 / 级联清理；全量测试共 30 个文件。
+  要点 / 风险 / 设置 / 账号与鉴权 / 任务流水 / 审计 / 级联清理；全量测试共 31 个文件。
 
 ### P0 修复：风险标记口径、测试数据清理、历史列表分页筛选（2026-12-24）
 
@@ -929,4 +929,12 @@ python tests/make_ground_truth_audio.py        # 重新生成带标注的测试�
   test_abstractive_summary 29/29、test_outline_rewriter 51/51、test_minutes_outline 42/42、
   test_long_audio_stability 34/34、test_topic_drift 7/7、test_data_retention 10/10、
   test_summary_refinement 9/9、test_voice_pipeline 53/53、test_realtime_http 24/24；
-  `tests/run_all_tests.py` 现为 30 个测试文件。
+  `tests/run_all_tests.py` 现为 31 个测试文件。
+
+### 转写引擎：优先 SeACo-Paraformer（2026-12-25）
+
+- **背景**：原 paraformer-large 虽接受 `hotword` 参数，但模型内部没有热词偏置，热词表等于没加。SeACo-Paraformer 是同规模的 paraformer-large + 热词上下文偏置（CIF 加权），不额外占内存、不改识别速度。
+- **改法**：`modules/model_registry.py` 的 `funasr_model_paths()` 先找 `seaco`、找不到再回退 `paraformer`；`models/funasr/` 下只有原模型时行为完全不变，不需要改配置。SeACo 与 paraformer 共用同一个 fsmn-vad / ct-punc / CAM++，其余链路不变。
+- **实测**（会议 116 片段，85 秒，CPU）：SeACo 纯识别约 12 秒（加载除外），与 paraformer-large 同一量级；无热词 243 字、带热词 247 字。效果有限：热词把「国务院新闻」补成「国务院新闻办」，但「财政部关税思想」「海关署」「市监管总局」等专有名词错字仍未修好，个别句子还换了错法。结论：这是把热词从“摆设”变成“可用”的低成本修正，不是准确率的大跃升；要再上一个台阶需要更大的 ASR 模型或人工校对。
+- **对照试过但不做默认**：Whisper large-v3-turbo（本地 1.5GB 下载、首次加载 441.6 秒）同一片段 24.7~32.8 秒（比 SeACo 慢 2~3 倍），个别机构名更接近但仍错字多、标点差；Qwen2.5-1.5B 逐句校对 32 秒，句子更通顺但实体仍错、有臆改人名风险。两者都只适合做人工可选的「二次校对」，不接入默认链路。
+- **测试**：`tests/test_asr_engine_selection.py` 7/7（无 SeACo 回退 paraformer、SeACo 存在时优先、VAD/标点不受影响）；`tests/run_all_tests.py` 计划加入该文件（31 个文件）。
