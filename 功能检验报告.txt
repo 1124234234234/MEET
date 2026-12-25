@@ -875,3 +875,55 @@ bge-small-zh-v1.5 句向量余弦相似度；与关键词命中（权重 10 分�
       structured_item 12、compliance_risk 31，纪要 3 份文档与原始 m4a/预处理 wav 一并恢复；
       恢复后会议 100 场，115 可在列表搜索“长江电力”打开，评分 53.0、说话人 6 人、转写 452 句；
       默认清理模式收紧为 ('并发实测',)，长会议不会被默认清理脚本再次删掉。
+
+64. **纪要抽取语义门：不是决定/要求的句子一律丢弃，并清理 115 场错误的“会议要求”表**（2026-12-24）：
+    - 现象：115 场（真实长会议实测-长江电力业绩说明会，58 分钟）的纪要「三、会议要求」
+      整张表是错的：负责人“其中施工”“省级价格主管部门”“李”，截止时间“60个月、9个月”，
+      事项含“与国网公司和南网公司签订长期供收电合同”“减少三峡有部分机组到期的机器设备
+      的折旧”“回答折旧问题”等；库里 structured_item 12 条（decision 6、action 6，全部
+      confirmed、human_edited；其中 3 条 action 为人工改动 source=manual）。该场是业绩
+      说明会，本没有决议/要求。
+    - 根因：旧校验只验证“引用原文在不在/字覆盖/数字与截止时间是否原文/负责人是不是人名”，
+      不判断依据句本身是不是决定或要求；Qwen2.5-1.5B 把业绩汇报（“顺利完成…投产”“实现
+      利润…”“荣获…奖项”“已组织开展…技术论证”“积极争取纳入规划”“容量调整正在进行”）、
+      政策解读（“政策也明确了…”“下面我来回答第二个问题…”）、问答串场（“好，我来回答
+      折旧的问题。”）当成了决定/要求；负责人从“其中施工准备是九个月”抽出“其中施工”。
+    - 修复（modules/minutes_extractor.py）：
+      * 新增语义门：_META_TALK、_STRONG_DIRECTIVE、_ASSIGNMENT、_NAMED_ASSIGN（捕获名字后
+        再过 _looks_like_person_owner，排除“施工”这类词）、_SELF_SUBJECT/_SELF_MODAL、
+        _OBSERVATION、_SELF_COMMIT、_DECISION_CUE；新增 _has_named_assignment、
+        _has_self_commitment、_looks_like_decision_sentence、_looks_like_action_sentence；
+        _ground_decision / _ground_action 加语义门。
+      * 决定句必须含拍板词（决定/定了/原则同意/批准/就按…）或明确分派；要求句必须有强
+        要求/分派/当场承诺；问答串场、业绩陈述、政策介绍、意向（可能/争取/希望）全部不算。
+      * 负责人：第一人称仅当本句是当场承诺（_SELF_COMMIT）才归本句发言人；别的 SPEAKER_n
+        是模型猜测不认；仍保留原文“由王经理负责”点名认；不是承诺时先置空再走原句人名查找。
+      * _INSTRUCTION 重写为 11 条，带 6 条 115 真实反例与“宁可少抽不要硬凑”。
+    - 测试：tests/test_minutes_extraction.py 新增 [3.1] 真实误抽样本回归（12 条真实依据句
+      逐条过两个语义门全部丢弃；正常决定/承诺/明确分派保留；错 SPEAKER 编号不当负责人）
+      共 93/93 通过；回归 test_minutes_quality 44/44、test_meeting_documents 74/74、
+      test_summary_evidence 38/38、test_p0_fixes 35/35、test_database_backend 97/97 通过。
+    - 复测与二次收紧：第一次清理后用严格版对 115 重跑，仍漏出 2 条——“…争取完成三千
+      零六十亿千瓦时的发电目标，我实际为股东创造稳定回报具体的举措”“…我们也在积极的
+      推进，尽量的争取去把这个长期的合同尽快的签订下来”（后者还被错给负责人
+      SPEAKER_03、截止时间“尽快”）。根因：_SELF_SUBJECT 和 _SELF_MODAL 只要在全句
+      任意位置同时出现就判为承诺；“尽快”又被 _STRONG_DIRECTIVE 单列，且 _SELF_COMMIT
+      把进行时“我们也在积极的推进”当成认领。修法：_STRONG_DIRECTIVE 去掉“尽快”；
+      _SELF_MODAL 去掉“争取”、加入“尽快”；新增 _SELF_COMMIT_VERB（认领动作）；
+      主语/承诺前允许“由”；新增 _has_self_modal_clause——主语后 10 字内、不跨逗号的
+      同一小句里必须出现意愿词或认领动作，且“在/正在/争取/希望/努力…+动作”这类进行时
+      与意向不算；_has_self_commitment 与要求语义门都改为调用它。
+    - 二次验证：两句漏网 evidence 现在 _looks_like_action_sentence 为 False；正例
+      “我这边周五可以出…”“大家尽快完成验收。”“我明天提交报告。”“由我负责对接演示
+      版本。”仍为 True。测试 [3.1] 追加 round2 两句与三条断言，共 96/96 通过、exit=0。
+    - 数据修复：备份 backup/voice-reco_backup_20261224_2315.zip、backup/
+      meeting_analysis_20261224_2315.db、backup/meeting115_items_before_strict_20261224_
+      2315.json、tag backup-before-extraction-strict-20261224 后，清空 115 的 decisions/
+      action_items 与 structured_item（12→0）、minutes_confirmed_at 置空，用 452 条转写
+      重建三份 md，并重新导出 会议纪要.docx（38482 字节）；新 会议纪要.md（4296 字节）
+      只剩“一、会议摘要、附：讨论要点、附：合规检查结果”三个标题。重跑漏出 2 条后再次
+      清空（要求 2→0、structured_item 2→0，confirmed 仍为空），重写 md 并重新导出 docx、
+      会议纪要.txt（4400 字节）、会议纪要.pdf（184952 字节）；逐一读取 md/txt/docx/pdf，
+      均不含“会议决定”“会议要求”。第三次整场重跑：changed=false、dropped=18、
+      decisions 0、actions 0，库内 structured_item=0，文档保持干净。
+    - 文档：README 第 441 节（语义门、同一小句、实测）、API_DOC 3.9、技术文档 11.14、本报告 #64。

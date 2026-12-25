@@ -228,6 +228,78 @@ def test_action_grounding():
            str([a.get('deadline') for a in out['actions']]))
 
 
+# 真实失败样本（115 场业绩说明会，离线 Qwen 抽取）：把业绩汇报、政策解读、问答串场
+# 当成了"会议决定"或"会议要求"，导致纪要表格整页都是错的。这些句子即使逐字引用
+# 原文、负责人与截止时间都能定位，也不应进入决定/要求。
+_REAL115_EVIDENCE = [
+    '二零二五年，长江电力顺利完成闭炉盛家旺山水电站的接机、发电和初期受托运管工作。',
+    '二零二五年，泸州市公司实现利润总额两点九八亿美元，较收购初期增长百分之四十三。',
+    '二零二五年，公司荣获省部行业学会科学技术奖项。',
+    '目前的话呢，公司这边已经系统的组织开展了香加坝和葛洲坝扩机的前期的一个技术论证。',
+    '公司呢也就把这两个扩基项目的话，也给国家能源局进行了一个专题的汇报，积极的争取纳入国家的相关规划等纳入国家规划之后，公司将可以有序的推进可言。',
+    '关于这个容量调整，公司在目前正在推的主要是这个西罗渡和限街坝电站的这个容量调整。',
+    '这葛洲坝扩机的总工期是六十个月，其中施工准备是九个月，主体工程四十二个月，工程完成七十九个月啊，这是扩基的一个整体的一个节奏和布局。',
+    '然后这个政策也明确了，是在六三六三三号文出台之后开工的抽蓄电站呃，是由省级价格主管部门按照一审一价的原则去制定统一的一个容量电价。',
+    '下面我来回答第二个问题，幺幺四号文在六三三号文的基础上，分类完善了抽血容量和价格的电价规则，增量项目，由一场议价改为一审议价，各地按照弥补同期新开工电站平均成本的原则，制定省内统一的容量电价、阴道投资主体，强化成本控制，抽取项目，通过参与电能量交易和辅助服务等获得市场收益。',
+    '这个呃国网公司和南网公司签订的这个长期的供收电合同。',
+    '嗯，您关注到二五年的，我们折旧费用减少，确实都是三峡有部分机组到期，它的机器设备呃相应的这个折旧减少。',
+    '好，我来回答折旧的问题。',
+]
+
+
+def test_real_meeting_rejects_reports_and_qa():
+    print('\n[3.1] 真实误抽样本：汇报/政策/问答串场不得当成决定或要求')
+    sents = [{'speaker': 'SPEAKER_00', 'start_time': float(i), 'text': text}
+             for i, text in enumerate(_REAL115_EVIDENCE)]
+    bad_decisions, bad_actions = [], []
+    for i, text in enumerate(_REAL115_EVIDENCE):
+        decision = minutes_extractor._ground_decision({'text': text, 'source': i}, sents)
+        action = minutes_extractor._ground_action(
+            {'task': text, 'owner': '', 'deadline': '', 'source': i}, sents)
+        if decision:
+            bad_decisions.append(i)
+        if action:
+            bad_actions.append(i)
+    record('业绩数据/已开展工作/政策解读：6 条全部不算会议决定', not bad_decisions, str(bad_decisions))
+    record('工期/政策主体/问答串场/事实改写：6 条全部不算会议要求', not bad_actions, str(bad_actions))
+    record('“我来回答…问题”串场句不算要求',
+           not minutes_extractor._looks_like_action_sentence('下面我来回答第二个问题，幺幺四号文在六三三号文的基础上。'))
+    record('真决定/真承诺/明确分派仍能通过语义门',
+           minutes_extractor._looks_like_decision_sentence('好，那我们今天定一下，满意度看板这个需求分两期上线。')
+           and minutes_extractor._looks_like_action_sentence('我这边周五可以出一个可演示的版本，本版先上线查询功能。')
+           and minutes_extractor._looks_like_action_sentence('王经理负责对接演示版本'))
+    item = minutes_extractor._ground_action(
+        {'task': '周五可以出一个可演示的版本', 'owner': 'SPEAKER_03', 'deadline': '周五', 'source': 1}, SENTENCES)
+    record('不是本句发言人的 SPEAKER 编号不能当负责人；来自本人承诺的才保留',
+           bool(item) and item['owner'] == 'SPEAKER_01' and item['owner_source'] == 'speaker',
+           str(item and (item.get('owner'), item.get('owner_source'))))
+
+    # 第二轮重跑 115 时仍漏过的 2 句：全句散落着“我/我们 + 争取/尽快”，但都不是承诺
+    round2 = [
+        '三峡水库来水总量不低于四千八百亿立方米情况下，且年内来水分布有利于发电的情况下，'
+        '六座电站争取完成三千零六十亿千瓦时的发电目标，我实际为股东创造稳定回报具体的举措。',
+        '那么还有部分的电站呢还在协商的过程中，我们也在积极的推进，尽量的争取去把这个长期的合同尽快的签订下来。',
+    ]
+    sents2 = [{'speaker': 'SPEAKER_03', 'start_time': float(i), 'text': text}
+              for i, text in enumerate(round2)]
+    leaked = []
+    for i, text in enumerate(round2):
+        decision = minutes_extractor._ground_decision({'text': text, 'source': i}, sents2)
+        action = minutes_extractor._ground_action(
+            {'task': text, 'owner': '', 'deadline': '尽快', 'source': i}, sents2)
+        if decision or action:
+            leaked.append(i)
+    record('重跑仍漏过的 2 句业绩展望/进行时陈述也不再算决定或要求', not leaked, str(leaked))
+    record('“发电目标/我们也在积极推进…尽快签订”语义门直接拒绝',
+           not minutes_extractor._looks_like_action_sentence(round2[0])
+           and not minutes_extractor._looks_like_action_sentence(round2[1]))
+    record('同一小句内“我+可以/会/尽快/认领动作”仍算承诺，全句散落不算',
+           minutes_extractor._looks_like_action_sentence('我这边周五可以出一个可演示的版本。')
+           and minutes_extractor._looks_like_action_sentence('大家尽快完成验收。')
+           and minutes_extractor._looks_like_action_sentence('我明天提交报告。')
+           and not minutes_extractor._looks_like_action_sentence('我们也在积极的推进，争取尽快完成。'))
+
+
 # ------------------------------------------------------------------ 4. 合并保护
 
 def test_merge_and_coerce():
@@ -629,6 +701,7 @@ def main():
     print('纪要要点受约束抽取 / 人工编辑接口 测试')
     print('=' * 72)
     for func in (test_numbering_chunks_json, test_decision_grounding, test_action_grounding,
+                 test_real_meeting_rejects_reports_and_qa,
                  test_merge_and_coerce, test_extract_with_fake_model,
                  test_candidates_and_strict_fields):
         try:

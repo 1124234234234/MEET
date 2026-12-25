@@ -1783,3 +1783,77 @@
       tests/run_all_tests.py 计划加入 test_p0_fixes.py（共 25 个测试文件）。
     - 文档：README（P0 修复小节、测试列表）、API_DOC（advisory 口径与清理命令）、部署说明
       （测试会议清理、升级自检）、技术文档与功能检验报告同步。
+
+  11.14 纪要抽取语义门：不是决定/要求的句子一律丢弃（2026-12-24）
+    - 起因：老师在 115 场（真实长会议实测-长江电力业绩说明会，58 分钟）的 Word 纪要里看到
+      「三、会议要求」整张表都是错的（负责人"其中施工""李"，截止时间"60个月、9个月"，
+      事项是"与国网公司和南网公司签订长期供收电合同""减少三峡有部分机组到期的机器设备
+      的折旧""回答折旧问题"等），用户问"这个要求没法更准确了吗"。核查生产库：该场
+      structured_item 12 条（decision 6、action 6，全部 status=confirmed、human_edited=true；
+      其中 3 条 action 是人工编辑 source=manual），而该场是业绩说明会，本没有任何决定或要求。
+    - 根因：旧校验只查"引用的原文句子在不在、字覆盖够不够、数字/截止时间是否在原文、负责人
+      是不是人名"，不判断这句话本身是不是"决定/要求"；Qwen2.5-1.5B 把业绩汇报（"顺利完成…
+      投产""实现利润…""荣获…奖项""已组织开展…技术论证""积极争取纳入规划""容量调整
+      正在进行"）、政策解读（"政策也明确了…""下面我来回答第二个问题…"）和问答串场
+      （"好，我来回答折旧的问题。"）当成了决定/要求；负责人还会从"其中施工准备是九个月"
+      里抽出"其中施工"、把只做介绍的发言人编成负责人。
+    - 修复（modules/minutes_extractor.py）：
+      * 新增语义门正则：_META_TALK（问答/串场："回答/回应/答复/解释/说明/介绍/汇报/讲/
+        谈/聊/说一下"+问题/提问等；"下面我来回答…"）、_STRONG_DIRECTIVE（必须/务必/一定要/
+        千万/记得/抓紧/尽快/要求…负责…）、_ASSIGNMENT（由/交给/交由/安排/要求/通知/请/
+        让/叫+承接动词）、_NAMED_ASSIGN（"王经理负责/李总牵头"，捕获名字 token 后再过
+        _looks_like_person_owner，避免"其中施工准备"被当成"某工负责"）、_SELF_SUBJECT、
+        _SELF_MODAL、_OBSERVATION（看到/了解到/注意到…）、_SELF_COMMIT（第一人称+可以/
+        会/一定/保证/负责/提交/完成/出/做…）、_DECISION_CUE（决定/定了/拍板/原则同意/
+        审议通过/批准/同意/就按…）。
+      * 新函数 _has_named_assignment(text)（finditer 后用人名过滤器）、_has_self_commitment
+        (evidence)、_looks_like_decision_sentence(evidence)（非问句；有 _DECISION_CUE，
+        或有明确分派）、_looks_like_action_sentence(evidence)（排除 _META_TALK；
+        强要求/分派→True；看到/了解到/汇报/回答→False；否则要求第一/二人称主语+意愿词）。
+        _ground_decision、_ground_action 在编号校验后加语义门，不过则返回 None。
+      * _resolve_owner 收紧：第一人称"我/我们/我这边"只有 _has_self_commitment 才归本句
+        发言人（"我这边周五可以出…"→SPEAKER_01）；SPEAKER_n 只有等于本句发言人且本句是
+        承诺才接受（别的编号是模型猜测，丢弃）；不是承诺/不是本句说话人的先设为空，
+        继续找原句"由/请/…+人名"与"王经理负责"，找不到才 ''
+      * _INSTRUCTION 提示词重写为 11 条：1 决定=明确拍板；2 列出业绩数据/已开展工作/政策
+        介绍不是决定（举 6 个 115 真实反例）；3 只收明确分派/当场承诺，"可能需要延期/
+        争取/希望"不算；4 问答串场不算要求（举 3 例）；5 不要把事实改写为任务（举签约、
+        折旧两例）；6~11 原文行号/负责人只认说话人或原文点名带称谓的人/截止时间不得取
+        工期/不重复/宁可少抽不要硬凑/只输出 JSON。
+    - 测试：tests/test_minutes_extraction.py 新增 [3.1] 真实误抽样本回归（12 条真实依据句）：
+      6 条业绩/政策不算决定、6 条工期/串场/事实改写不算要求、串场句"下面我来回答第二个
+      问题…"不算要求、真决定/真承诺/明确分派仍通过；另加"不是本句发言人的 SPEAKER 编号
+      不能当负责人"。全部 93/93 通过；回归 test_minutes_quality 44/44、
+      test_meeting_documents 74/74、test_summary_evidence 38/38、test_p0_fixes 35/35、
+      test_database_backend 97/97 全部通过。
+    - 生产数据修复（115 场）：备份 backup/voice-reco_backup_20261224_2315.zip、
+      backup/meeting_analysis_20261224_2315.db、backup/meeting115_items_before_strict_
+      20261224_2315.json、tag backup-before-extraction-strict-20261224 之后，清空该场
+      decisions/action_items（12 条全删，structured_item 同删为 0，minutes_confirmed_at
+      置空（旧确认是错内容，不能留着阻止重抽）；用 452 条转写重建 会议纪要.md / 会议记录
+      概要.md / 会议记录全文.md，并重新导出 会议纪要.docx。"二、会议决定""三、会议要求"
+      两节随空列表从文档中消失（md 仅剩"一、会议摘要 + 附：讨论要点 + 附：合规检查结果"，
+      4296 字节，docx 38482 字节）。
+    - 复测：清空 115 后用严格版重跑（run_extraction，8 块），decisions 0、actions 2（dropped 16）：
+      「争取完成三千零六十亿千瓦时的发电目标」（owner/deadline 空）、「签订长期供收电合同」
+      （owner=SPEAKER_03、deadline=尽快）。回放定位：第一句全句散落「，我」+「争取」被
+      _SELF_SUBJECT/_SELF_MODAL 同时命中；第二句「尽快」命中 _STRONG_DIRECTIVE，且
+      _SELF_COMMIT 命中进行时「，我们也在积极的推进」，负责人也随之错给 SPEAKER_03。
+    - 二次收紧（同文件）：
+      * _STRONG_DIRECTIVE 去掉「尽快」；_SELF_MODAL 去掉「争取」、加入「尽快」；
+      * 新增 _SELF_COMMIT_VERB（可以/会/一定/保证/负责/来/安排/落实/提交/完成/出/做/给/
+        搞定/处理/跟进/对接/准备/提供/上线/推进/牵头/承担）；
+      * _SELF_SUBJECT/_SELF_COMMIT 前导边界加「由」（"由我负责对接"算承诺）；
+      * 新增 _has_self_modal_clause(evidence)：主语后 10 字内、不跨逗号的同一小句里必须
+        出现 _SELF_MODAL 或 _SELF_COMMIT_VERB，且动词前有"正在/在/一直/也/已经/争取/
+        尽量/希望/努力"时视为进行时/意向不算；_has_self_commitment 与要求语义门末尾
+        均改为调用它（原实现只看全句是否同时出现主语和意愿词）。
+    - 复测结果：两句漏网 evidence 的 _looks_like_action_sentence/_has_self_commitment 均为
+      False；正例 6 句仍为 True。测试 [3.1] 增加 round2 两句 + 三条断言（预期 96 项），
+      实际 96/96 通过、exit=0。
+    - 生产数据：出现 2 条漏网后再次清理 115（决定 0、要求 2→0、items 2→0、confirmed=None），
+      用 452 条转写重写三份 md；重新导出 会议纪要.docx（38482B）、会议纪要.txt（4400B）、
+      会议纪要.pdf（184952B）；逐一读取确认 md/txt/docx/pdf 均不含「会议决定」「会议要求」。
+      第三次整场重跑 run_extraction：changed=false、dropped=18、decisions 0、actions 0，
+      库内 structured_item=0，文档保持干净。
+    - 文档：README 第 441 节更新语义门/同一小句/实测、API_DOC 3.9、本报告 #64、技术文档 11.14。

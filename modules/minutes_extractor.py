@@ -76,6 +76,57 @@ _QUESTION_TAIL = re.compile(r'[？?]\s*$')
 _QUESTION_CUE = re.compile(
     r'[？?]|[吗呢]\s*[。.]?\s*$|有没有|是不是|能不能|可不可以|要不要|会不会|是否|如何|怎么办|为什么'
 )
+# 主持串场 / 问答 / 汇报介绍：“我来回答折旧的问题”“下面我来介绍一下…”，这些不是要求。
+# 真实会议里 Qwen 曾把这类句子当成行动要求（“回答折旧问题”），所以在这里挡掉。
+_META_TALK = re.compile(
+    r'(?:回答|回应|答复|解释|说明|介绍|汇报|讲|谈|聊|说一下)[^，。；？]{0,10}?'
+    r'(?:问题|疑问|提问|第[0-9一二三四五六七八九十]{1,3}个|一下)'
+    r'|(?:我|我们|咱们|这边|我这边|我们这边)(?:们|这边)?(?:先|来|再|也)?'
+    r'(?:回答|回应|答复|解释|说明|介绍|汇报|讲讲|谈谈|聊聊)'
+    r'|(?:问题|提问)[^，。；？]{0,6}?(?:我|我们)(?:来|先)?(?:回答|回应|答复)'
+)
+# 明确的指令 / 义务口气（“必须提交”“请…负责”“由…负责”）
+_STRONG_DIRECTIVE = re.compile(
+    r'必须|务必|一定要|千万|记得|别忘了|不要忘了|抓紧|'
+    r'(?:要求|安排|通知|请(?!问)|让|叫)\s*[^，。；？]{0,12}?'
+    r'(?:负责|牵头|跟进|落实|对接|承办|提交|完成|处理|准备|组织|确认|整改|开展|推进|做好|办理|制定|提供|参加|配合)'
+)
+# “由王经理负责…”“交给李四牵头…”：有明确承接人的分派
+_ASSIGNMENT = re.compile(
+    r'(?:由|交给|交由|安排|要求|通知|请(?!问)|让|叫)\s*[^，。；？]{0,12}?'
+    r'(?:负责|牵头|跟进|落实|对接|承办|提交|完成|处理|准备|组织|确认|整改|开展|推进|做好|办理|制定)'
+)
+# “王经理负责…”“李四牵头…”：句首/标点后 人名+承接动词
+_NAMED_ASSIGN = re.compile(
+    r'(?:^|[，。；、\s])([^，。；？\s]{1,5}?(?:' + _PERSON_TITLE + r'|总|工))\s*'
+    r'(?:负责|牵头|跟进|落实|对接|提交|完成|处理|准备|组织|确认)'
+)
+# 第一/第二人称 + 意愿/情态词：当场承诺（“我这边周五可以出…”）或当面分派（“你明天要交”）
+_SELF_SUBJECT = re.compile(
+    r'(?:^|[，。；、\s]|由)(?:我|我们|咱们|我方|我这边|我们这边|咱们这边|你|您|你们|各位|大家)'
+)
+_SELF_MODAL = re.compile(
+    r'可以|会(?!议)|能(?!力)|必须|需要|应该|应当|务必|记得|负责|承诺|保证|一定|尽快'
+)
+# 现场认领的具体动作（“我明天提交报告”），但要排除“在推进/争取完成”这类进行时与意向
+_SELF_COMMIT_VERB = re.compile(
+    r'(?:可以|会(?!议)|一定|保证|负责|来(?!自)|安排|落实|提交|完成|出(?!来)|做|给|搞定|'
+    r'处理|跟进|对接|准备|提供|上线|推进|牵头|承担)'
+)
+# “我们可以看到 / 您关注到…”：观察、回顾、介绍，不是承诺
+_OBSERVATION = re.compile(r'看到|看出|发现|知道|了解到|注意到|关注到|回顾|观察|感受到|认识到')
+# 第一人称的当场承诺（负责人兜底时用）
+_SELF_COMMIT = re.compile(
+    r'(?:^|[，。；、\s]|由)(?:我|我们|咱们|我方|我这边|我们这边|咱们这边)(?:这边|们)?'
+    r'[^，。；？]{0,12}?'
+    r'(?:可以|会(?!议)|一定|保证|争取|负责|来(?!自)|安排|落实|提交|完成|出|做|给|搞定|处理|跟进|对接|准备|提供|上线|推进|牵头|承担)'
+)
+# 明确的决议/拍板口气
+_DECISION_CUE = re.compile(
+    r'决定|定了|定下来|定好|定一下|就这么定|就这样定|拍板|敲定|议定|(?<!不)确定|'
+    r'原则同意|一致同意|审议通过|表决通过|投票通过|一致通过|会议通过|批准|同意|'
+    r'会议(?:研究|讨论)?明确|形成决议|结论是|就按|就照|按[^，。；？]{2,16}(?:来|执行|办|推进|实施)'
+)
 # 中文数字 + 量词（两周 / 三个月 / 五天 / 两期 …）：必须原样出现在依据里
 _CN_NUMBER = re.compile(
     r'[零〇一二两三四五六七八九十百千]+(?:个)?(?:工作日|周|天|月|年|小时|分钟|人|次|期|项|款|条|份|页|台|套|步|倍)'
@@ -227,15 +278,17 @@ _INSTRUCTION = """下面是从一场会议的完整转写里，按线索词（�
 请只抽取【明确形成的决定】和【明确分派的行动要求】，输出 JSON：
 {{"decisions":[{{"text":"决定内容","source":行号}}],"actions":[{{"task":"要做的事","owner":"负责人","deadline":"截止时间","source":行号}}]}}
 规则：
-1. 决定：有人明确拍板、达成一致或明确结论。建议、提问、可能性、寒暄、普通事实陈述一律不算。
-2. 行动要求：明确要求某人做什么、或有人承诺去做。疑问句、征求意见不算。task 尽量直接引用原句，不添加原文没有的信息。
-3. source 必须是该决定/要求所依据的那一行的行号（方括号里的整数），decisions 和 actions 的每一项都要有；漏写或写错 source 的条目会被程序直接丢弃。
-4. owner：只填该行的说话人编号（如 SPEAKER_01），或该行原文里明确点名、带称谓的人名（如 王经理、李总）；泛指部门、机构、普通词语不算负责人；没有就填 ""。
-5. deadline：只填该行原文里明确说出的截止时间（如 周五、下周三、月底、3月15日）；"总工期60个月"这类工期描述不是截止时间；原文没说就填 ""。
-6. 每条内容与原文一致，不要改写数字、人名、时间；同一件事只输出一次。
-7. 最多 {max_decisions} 条决定、{max_actions} 条要求；没有就给空数组 []。
-8. 请逐个候选项仔细判断，把每一处明确的决定、每一项明确的要求都抽出来（可以有多条，不要只抽一条）；候选句里没有决定/要求就给空数组，不要硬凑。
-9. 只输出 JSON 对象。
+1. 决定：会议主持人或与会者明确拍板、达成一致或宣布结论（如“就这么定了”“会议同意/通过/决定/要求”）。建议、提问、可能性、寒暄、普通事实陈述一律不算。
+2. 工作汇报、业绩数据、已开展或正在推进的工作、政策文件介绍、行业情况说明，都只是陈述事实，不是会议决定。例如“公司顺利完成…投产”“实现利润…”“荣获…奖项”“已组织开展…论证”“积极争取纳入规划”“容量调整正在进行中”都不是决定，绝不能因为句子里有“完成/组织/争取/推进”就输出。
+3. 行动要求：只收两类——(a) 会上明确要求某人/某部门去做（如“必须…”“务必…”“由王经理负责…”“请…”“让…”“明天把…交上来”）；(b) 说话人当场承诺自己去做（如“我这边周五可以出…”）。仅表达可能、计划、愿望（“可能需要延期”“争取…”“希望…”）不算。
+4. 问答和主持串场不是要求：“我来回答一下这个问题”“下面我来回答第二个问题”“您关注到的折旧问题…”“谢谢”“下一个问题”这类话一律不算；解读政策、解释数据、回答问题本身都不是行动要求。
+5. 不要把事实改写成任务：原文只是说“与国网公司和南网公司签订的这个长期供收电合同”“折旧费用减少”，就不能总结成“签订长期供收电合同”“减少折旧”当成要求。task 必须是原文里本来就有的行动/安排，不要写成原文没有的动词短语。
+6. source 必须是该决定/要求所依据的那一行的行号（方括号里的整数），decisions 和 actions 的每一项都要有；漏写或写错 source 的条目会被程序直接丢弃。
+7. owner：只填该行的说话人编号（如 SPEAKER_01），或该行原文里明确点名、带称谓的人名（如 王经理、李总）；泛指部门、机构、政策主体不算负责人，只负责介绍或回答的人也不算负责人；没有就填 ""。
+8. deadline：只填该行原文里明确说出的截止时间（如 周五、下周三、月底、3月15日）；"总工期60个月"这类工期/时长不是截止时间；原文没说就填 ""。
+9. 每条内容与原文一致，不要改写数字、人名、时间；同一件事只输出一次。
+10. 最多 {max_decisions} 条决定、{max_actions} 条要求；没有就给空数组 []。宁可少抽、漏抽，也不要硬凑；不确定是不是决定或要求时不要输出。
+11. 只输出 JSON 对象。
 
 候选句：
 {transcript}
@@ -330,6 +383,35 @@ def _owner_in_assignment_context(name, evidence):
     return False
 
 
+def _has_self_modal_clause(evidence):
+    """同一小句里，第一/二人称后面紧跟意愿词或认领动作，才算当场承诺/分派。
+
+    只在全句里同时出现“我/我们”和“争取/尽快”不算：业绩说明会里
+    “……发电目标，我……具体的举措”“我们也在积极的推进，尽量争取……尽快签订”
+    都会被误判成承诺。因此要求主语后 10 个字内（且不跨逗号）出现意愿词/认领动作，
+    并排除“在推进 / 争取完成 / 希望完成”这类进行时与一厢情愿。
+    """
+    text = str(evidence or '')
+    for match in _SELF_SUBJECT.finditer(text):
+        tail = text[match.end():match.end() + 10]
+        tail = re.split(r'[，。；！？,;?!]', tail)[0]
+        if not tail:
+            continue
+        if _SELF_MODAL.search(tail):
+            return True
+        if _SELF_COMMIT_VERB.search(tail):
+            if re.search(r'(?:正在|在|一直|也|已经|争取|尽量|希望|努力)[^，。；]{0,5}?'
+                         + _SELF_COMMIT_VERB.pattern, tail):
+                continue
+            return True
+    return False
+
+
+def _has_self_commitment(evidence):
+    """这句话里说话人是否在当场承诺/认领一件事（“我这边周五可以出…”）。"""
+    return _has_self_modal_clause(evidence)
+
+
 def _resolve_owner(raw_owner, evidence, sentence_speaker, sentences):
     """负责人：只认说话人编号、原文里处于指派语境的人名，否则留空。
 
@@ -342,12 +424,16 @@ def _resolve_owner(raw_owner, evidence, sentence_speaker, sentences):
         raw = f'SPEAKER_{int(match.group(1)) - 1:02d}'
     if raw in ('我', '我们', '咱们', '我方', '这边', '我这边', '我们这边', '咱们这边'):
         # 模型常把“我这边”当成负责人；它不是具名，按该句发言人归属更稳妥
-        return sentence_speaker, 'speaker'
-    if re.fullmatch(r'SPEAKER_\d+', raw):
-        known_speakers = {str(s.get('speaker') or '') for s in sentences if isinstance(s, dict)}
-        if raw in known_speakers or raw == sentence_speaker:
-            return raw, ('speaker' if raw == sentence_speaker else 'explicit')
-        return '', ''
+        # 但只有当场承诺（“我这边周五可以出…”）才归到发言人；介绍/回答不算。
+        if _has_self_commitment(evidence):
+            return sentence_speaker, 'speaker'
+        # 不是我方承诺：继续看这句里有没有“由王经理负责”这类明确分派
+        raw = ''
+    elif re.fullmatch(r'SPEAKER_\d+', raw):
+        # 别的说话人编号在原文里没有依据，不能凭模型指定；只能把承诺归给本句说话人。
+        if raw == sentence_speaker and _has_self_commitment(evidence):
+            return raw, 'speaker'
+        raw = ''
     if raw and len(raw) <= 80 and _owner_in_assignment_context(raw, evidence):
         return raw, 'explicit'
     # 模型没给或给的不是人名：再从原句里找“由/请/交给 + 称谓人名”
@@ -363,7 +449,7 @@ def _resolve_owner(raw_owner, evidence, sentence_speaker, sentences):
         cand = m.group(1)
         if _looks_like_person_owner(cand):
             return cand, 'explicit'
-    if re.search(r'我(来|负责|去|会|这边)?|我们(来|负责|这边)?|咱们(来|负责)?', evidence):
+    if _has_self_commitment(evidence):
         return sentence_speaker, 'speaker'
     return '', ''
 
@@ -444,6 +530,49 @@ def _numbering_matches(text, evidence):
     return True
 
 
+def _has_named_assignment(text):
+    """句中出现“王经理负责 / 李总牵头”这类具名分派，且命中的名字要像人名。
+
+    仅用正则会误把“其中施工准备”里的“工…准备”当成“某工负责”，所以对命中的
+    名字再过一遍 _looks_like_person_owner（会排除“施工”等停用词）。
+    """
+    for match in _NAMED_ASSIGN.finditer(str(text or '')):
+        if _looks_like_person_owner(match.group(1)):
+            return True
+    return False
+
+
+def _looks_like_decision_sentence(evidence):
+    """依据句本身是否像“形成了决议 / 拍了板”。
+
+    Qwen 曾把“2025 年顺利完成…投产”“荣获…奖项”“积极争取纳入规划”这类工作汇报
+    当成会议决定；这里要求依据句里确有决议口气（或明确的分派决定），否则整条不要。
+    """
+    text = str(evidence or '')
+    if not text or _QUESTION_CUE.search(text):
+        return False
+    if _DECISION_CUE.search(text):
+        return True
+    # “下周三的评审由王经理负责对接…”这类明确分派，也可作为会议决定保留
+    return bool(_ASSIGNMENT.search(text) or _has_named_assignment(text))
+
+
+def _looks_like_action_sentence(evidence):
+    """依据句本身是否像“行动要求或当场承诺”。
+
+    业绩陈述、政策解读、问答串场（“我来回答折旧的问题”）即使含完成/签订/减少等词，
+    也不算要求；宁可漏，也不要把汇报内容填进“会议要求”表。
+    """
+    text = str(evidence or '')
+    if not text or _META_TALK.search(text):
+        return False
+    if _STRONG_DIRECTIVE.search(text) or _ASSIGNMENT.search(text) or _has_named_assignment(text):
+        return True
+    if _OBSERVATION.search(text):
+        return False
+    return _has_self_modal_clause(text)
+
+
 def _ground_decision(raw, sentences):
     if not isinstance(raw, dict):
         return None
@@ -459,6 +588,8 @@ def _ground_decision(raw, sentences):
     if not _is_grounded(text, evidence):
         return None
     if not _numbering_matches(text, evidence):
+        return None
+    if not _looks_like_decision_sentence(evidence):
         return None
     try:
         moment = round(float(sentence.get('start_time') or 0), 2)
@@ -488,6 +619,8 @@ def _ground_action(raw, sentences):
     if not _is_grounded(text, evidence):
         return None
     if not _numbering_matches(text, evidence):
+        return None
+    if not _looks_like_action_sentence(evidence):
         return None
     try:
         moment = round(float(sentence.get('start_time') or 0), 2)
