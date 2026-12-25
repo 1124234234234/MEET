@@ -269,6 +269,59 @@ def test_internal_training_stays_meeting():
         shutil.rmtree(root, ignore_errors=True)
 
 
+def test_press_conference_stays_meeting():
+    print('\n[3c2] 长时间两人发布会不按“客户沟通纪要”简版')
+    from modules import minutes_writer
+
+    class PressMeeting:
+        id = 904
+        title = '政府发布会实测-介绍中国加入世贸组织25周年'
+        date = None
+        created_at = None
+        duration = 3478
+        summary = '发布会介绍了入世25周年情况，并回答记者提问。'
+        keywords = json.dumps([], ensure_ascii=False)
+        topics = json.dumps(['客户服务', '工作汇报'], ensure_ascii=False)
+        sentiment = '{}'
+        action_items = '[]'
+        decisions = '[]'
+        total_score = 40.0
+        score_level = '不合格'
+        location = '北京'
+        host = '国务院新闻办公室'
+        recorder = None
+        audio_path = None
+        documents_dir = None
+
+    segments = [
+        {'speaker': 'SPEAKER_00', 'text': '各位记者朋友，大家好，欢迎出席国务院新闻办新闻发布会。',
+         'start_time': 0.0, 'end_time': 5.0},
+        {'speaker': 'SPEAKER_01', 'text': '谢谢主持人，您好，我是总台记者，请问今年外贸情况如何？',
+         'start_time': 5.0, 'end_time': 10.0},
+    ]
+    root = tempfile.mkdtemp(prefix='minutes_press_')
+    try:
+        stored = minutes_writer.write_documents(PressMeeting(), segments, root=root)
+        minutes = open(stored['minutes'], encoding='utf-8-sig').read()
+        record('长时间发布会用会议纪要模板而非客户沟通纪要',
+               '# 政府发布会实测-介绍中国加入世贸组织25周年 · 会议纪要' in minutes
+               and '客户沟通纪要' not in minutes)
+        record('发布会不出现“沟通时间/沟通内容”',
+               '沟通时间' not in minutes and '沟通内容' not in minutes)
+        record('正式会议字段保留（会议时间/会议摘要）',
+               '会议时间' in minutes and '会议摘要' in minutes)
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+    record('短时客户通话判断不受影响（仍为客户沟通纪要）',
+           minutes_writer._meeting_kind(
+               {'SPEAKER_00': {'count': 1}}, 36, ['客户沟通'],
+               '您好，我是小王，给您介绍一下保单', title='未命名会议') == 'communication')
+    record('标题含“发布会”时即使很短也按正式会议',
+           minutes_writer._meeting_kind(
+               {'SPEAKER_00': {'count': 1}}, 20, [], '您好', title='某新闻发布会') == 'meeting')
+
+
 def test_training_requirements_section():
     print('\n[3e] 培训会议增加“培训要求”，不把要求当待办')
     from modules import minutes_writer
@@ -384,6 +437,7 @@ def main():
     test_structured_minutes_document()
     test_communication_template()
     test_internal_training_stays_meeting()
+    test_press_conference_stays_meeting()
     test_training_requirements_section()
     test_training_chatter_is_not_action()
     test_legacy_strings_still_work()

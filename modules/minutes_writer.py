@@ -565,9 +565,14 @@ def _looks_like_action(text):
 
 _CUSTOMER_TOPICS = {'客户沟通', '产品介绍', '理赔服务', '销售推广', '客户服务'}
 _GENERIC_TITLES = {'', '未命名会议', '实时会议', '实时转写会议'}
+# 发布会/记者会等公开会议：即便只分出 2 人、口播里“您/我是”很多，也按正式会议
+_PRESS_TITLE_MARKERS = ('发布会', '新闻发布', '新闻办', '通气会', '记者会', '答记者问',
+                        '说明会', '报告会')
+# 客户通话简版只用于短通话；超过 30 分钟的一律按正式会议纪要
+_COMMUNICATION_MAX_SECONDS = 1800
 
 
-def _meeting_kind(speakers, duration, topics, text='', decisions=None, actions=None):
+def _meeting_kind(speakers, duration, topics, text='', decisions=None, actions=None, title=''):
     """区分正式会议与客户通话，用于选择纪要版式。
 
     规则刻意保守：
@@ -577,6 +582,10 @@ def _meeting_kind(speakers, duration, topics, text='', decisions=None, actions=N
       - 参与人不超过 2 人。
     这样能把短销售通话识别成“客户沟通纪要”，也不会把内部销售例会、
     培训或测试录音误判成客户通话。
+
+    2026-12-25 补：73 分钟国新办发布会（会议 116）只分出 2 人、口播里“您/我是/您好”
+    很多，曾因此被判成“客户沟通纪要”（沟通时间/沟通内容）。现在标题含发布会/记者会
+    等词、或时长超过 30 分钟的一律按正式会议；短客户通话仍走客户沟通纪要。
     """
     if decisions or actions:
         return 'meeting'
@@ -584,9 +593,15 @@ def _meeting_kind(speakers, duration, topics, text='', decisions=None, actions=N
     if speaker_count == 0:
         return 'meeting'
     text = text or ''
+    title = title or ''
+    if any(marker in title for marker in _PRESS_TITLE_MARKERS):
+        return 'meeting'
+    if (duration or 0) > _COMMUNICATION_MAX_SECONDS:
+        return 'meeting'
     meeting_markers = sum(text.count(key) for key in (
         '会议', '召开', '各位同事', '今天我们来讨论', '今天讨论', '谢谢大家',
-        '议程', '评审', '项目', '汇报', '部门', '议题', '介绍产品情况'))
+        '议程', '评审', '项目', '汇报', '部门', '议题', '介绍产品情况',
+        '发布会', '新闻发布', '记者'))
     sales_markers = sum(text.count(key) for key in (
         '您好', '你好', '我是', '给您', '联系您', '免费', '上门', '客户经理',
         '保单', '理赔', '推荐', '您'))
@@ -696,7 +711,8 @@ def build_minutes_document(meeting, transcriptions, compliance=None, body=None):
                      for name, info in sorted(speakers.items())]
 
     transcript_text = ''.join(seg.get('text') or '' for seg in (transcriptions or []))
-    kind = _meeting_kind(speakers, duration, topics, transcript_text, decisions, actions)
+    kind = _meeting_kind(speakers, duration, topics, transcript_text, decisions, actions,
+                         title=title)
     generic_title = title.strip() in _GENERIC_TITLES
 
     if kind == 'communication':

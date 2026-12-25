@@ -956,7 +956,31 @@ bge-small-zh-v1.5 句向量余弦相似度；与关键词命中（权重 10 分�
       before_cue_fix_20261225.json`、tag `backup-before-decision-cue-fix-20261225` 后，
       用新语义门过滤 116 已存条目：decisions 1→0、actions 0→0，`db_sync.sync_meeting_
       items` 后 structured_item=0（115 场仍 0），minutes_confirmed_at 仍空；用 398 条转写
-      和原合规报告重写文档，纪要按“客户沟通纪要”模板输出（沟通时间/地点/主持人/参会人员、
-      一、沟通内容），不再含“会议决定/会议要求”。服务重启加载新代码后待接口复验。
+       和原合规报告重写文档，纪要不再含“会议决定/会议要求”；但初版被“客户沟通纪要”
+       模板误判（见 #66），修复后已按正式《会议纪要》重写并重新导出。
     - 文档：README 第 441 节（“奠定了”第三次收紧 + 116 场实测段）、API_DOC 3.9、
       技术文档 11.14、本报告 #64/#65。
+
+66. **政府发布会 73 分钟被误套“客户沟通纪要”模板的修复（2026-12-25）**：
+    - 发现经过：清理 116 场误抽后，用 398 条转写重写文档，输出的 `会议纪要.md` 标题为
+      “政府发布会实测-国务院新闻办介绍中国加入世贸组织25周年（73分钟） · 客户沟通纪要”，
+      字段是“沟通时间/会议地点/主持人/参会人员 2 人/记录人”，正文只有“一、沟通内容”
+      （摘要 3 句）；docx/pdf/txt 也是旧模板。根因：`modules/minutes_writer.py` 的
+      `_meeting_kind` 只按说话人数（2 人）、销售词（您好/我是/给您/客户/服务…）数量与
+      会议词数量判断，未考虑会议时长和标题——记者提问中的客套话让 73 分钟发布会变成
+      “短通话”；topics 含“客户服务”又在 `topics` 里被当成客户沟通线索。
+    - 修复：新增 `_PRESS_TITLE_MARKERS = ('发布会','新闻发布','新闻办','通气会','记者会',
+      '答记者问','说明会','报告会')`、`_COMMUNICATION_MAX_SECONDS = 1800`；
+      `_meeting_kind(speakers, duration, topics, text='', decisions=None, actions=None,
+      title='')` 在说话人数判断后新增：标题含发布会类词 → 'meeting'；
+      `(duration or 0) > 1800` → 'meeting'；meeting_markers 增补 '发布会'、'新闻发布'、
+      '记者'；`build_minutes_document` 调用处传 `title=title`。
+    - 测试：`tests/test_minutes_quality.py` 新增 `[3c2] 长时间两人发布会不按“客户沟通纪要”
+      简版`（`test_press_conference_stays_meeting`）：3478 秒、2 位说话人、topics 含
+      “客户服务”的发布会必须输出 `# … · 会议纪要`，含“会议时间/会议摘要”，不含
+      “客户沟通纪要/沟通时间/沟通内容/会议要求”；另断言 36 秒销售通话仍为 communication、
+      短时长但标题含“新闻发布会”仍为 meeting。运行 49/49 通过、exit=0。
+    - 数据修复：对 116 场用新代码重写三份 md 并调用 `document_export.export_document`
+      重新导出 txt/docx/pdf：`会议纪要.md` 4294B、`.docx` 38423B、`.txt` 4389B、
+      `.pdf` 192101B；读取 docx 的 word/document.xml 与 txt 确认含“会议纪要/会议时间”、
+      不含“客户沟通纪要/会议要求”。接口复验与服务重启见部署记录。
