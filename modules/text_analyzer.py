@@ -2702,6 +2702,196 @@ def _summarize_long_with_evidence(text, digest, max_length, facts):
     return candidate
 
 
+# ===== 长会议「抽象式摘要」：依据标题 + 章节 + 覆盖要点改写，再通过事实门 =====
+#
+# 背景：116 场（73 分钟政府发布会）实测发现，证据式提示（每句必须给原文摘录）会让
+# 1.5B 模型直接照抄转写原句，摘要变成“李成先生，请他为大家介绍……”这类开场原话，
+# 口语、误识别和客套全在，读起来不像纪要。对长会议改为两段式：
+#   1) 抽象式：给模型【标题】+【章节标题】+【覆盖全程的关键原句】+【问答问题】，要它
+#      用第三人称书面语重写一段 3~5 句、150~280 字的摘要（不要求逐句摘录）；
+#   2) 事实门：数字/单位（含年份、百分比）、时刻须在模型所见材料里；机构名须在材料里
+#      （允许“国务院新闻办→国务院新闻办公室”这类前缀扩写）；材料没有的“第一/最大…”
+#      等评价词、材料没有的“今日/今天…”等时间词、第一人称/口语句式一律拦截。
+# 不过门就回退到原来的证据式摘要，证据式也不行再退回抽取式——保底路径不变。
+ABSTRACTIVE_MIN_CHARS = 60
+ABSTRACTIVE_MAX_NEW_TOKENS = 380
+# 生成摘要允许比 max_length 略长（最终 generate_summary 会截断到 max_length）
+ABSTRACTIVE_LENGTH_TOLERANCE = 40
+_ABSTRACTIVE_ORG_RE = re.compile(
+    r'[\u4e00-\u9fff]{2,10}?'
+    r'(?:委员会|办公室|办公厅|管理局|研究院|研究所|联合会|协会|学会|总局|总署|总台'
+    r'|公司|集团|银行|中心|医院|大学|学院|部门|局|部|委|办|署|厅|院)'
+)
+_ABSTRACTIVE_SUPERLATIVE_RE = re.compile(
+    r'第一|首个|首屈一指|唯一|最大|最小|最多|最少|最高|最低|最强|最佳|最好|最早|最新|最先进'
+)
+_ABSTRACTIVE_VAGUE_TIME = ('今日', '今天', '昨天', '昨日', '近日', '日前', '明天', '明日')
+_ABSTRACTIVE_DATE_RE = re.compile(r'(?:于|在)?\s*(?:\d{4}年)?\d{1,2}月\d{1,2}日')
+_ABSTRACTIVE_SPOKEN_WORDS = ('我们', '咱们', '大家', '各位', '呃', '谢谢')
+_ABSTRACTIVE_BULLET_LINE = re.compile(r'(?m)^\s*(?:#|[-*•]|\d+[.、])')
+_ABSTRACTIVE_RULES = (
+    '请写一段会议摘要（3~5 句，合计 150~280 字）。写作要求：\n'
+    '1. 第一句交代会议主题：主办方直接照抄【会议标题】里的原词，不要换成其他机构名；'
+    '随后概括主要内容与成果；材料含答记者问时，最后一句带过。\n'
+    '2. 用第三人称书面语重新组织概括，不要整句照抄；删掉口语、重复、称呼客套'
+    '（不要出现“我/我们/大家/呃/啊/谢谢”），不要写“某某先生，请他……”这类开场介绍原话。\n'
+    '3. 只能使用材料里的事实；数字、年份、机构名按材料原样写；材料里残缺、矛盾或看不清的数字不要写；'
+    '不要使用材料没有的“第一/首个/最大/最”等评价；材料没有给出日期时，不要写任何具体日期（如“2023年1月18日”）。\n'
+    '4. 不要写“今日/今天/近日/日前”等时间词；届次以【会议标题】为准；不要点具体人名，'
+    '不确定职务的人用“有关负责人”或“发言人”统称。\n'
+    '5. 只输出摘要正文，一段到底，不要分点、不要小标题、不要解释。'
+)
+
+
+def _build_abstractive_material(title, outline, digest):
+    """拼出抽象式摘要的输入材料：标题 + 章节标题 + 覆盖要点 + 问答问题。"""
+    parts = [f'【会议标题】{title or "会议纪要"}']
+    chapters = []
+    for chapter in (outline or {}).get('chapters') or []:
+        name = (chapter.get('title') or '').strip()
+        if name:
+            chapters.append(name)
+    if chapters:
+        parts.append('【会议栏目（按时间顺序）】' + '、'.join(chapters))
+    parts.append('【会议关键原句（按时间顺序，来自语音转写，可能有口语、重复和同音识别错误）】\n' + digest)
+    questions = []
+    for qa in (outline or {}).get('qa') or []:
+        question = (qa.get('question') or '').replace('\n', ' ').strip()
+        if question:
+            questions.append(question[:60])
+    if questions:
+        parts.append('答记者问（转录问题选摘）：' + '；'.join(questions[:6]) + '。')
+    return '\n\n'.join(parts)
+
+
+def _qwen_summarize_abstractive(material, max_length=300):
+    """长会议抽象式摘要：让 Qwen 把材料改写成一段第三人称书面摘要（纯文本）。"""
+    model, tokenizer = get_qwen_model()
+    if model is None:
+        return None
+    try:
+        import torch
+        system_prompt = (
+            '你是资深会议纪要撰稿人，擅长把口语化的会议转写材料概括成正式、通顺、忠于事实的会议摘要。'
+            '只输出摘要正文。'
+        )
+        user_prompt = material + '\n\n' + _ABSTRACTIVE_RULES
+        messages = [
+            {'role': 'system', 'content': system_prompt},
+            {'role': 'user', 'content': user_prompt},
+        ]
+        prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        inputs = tokenizer(prompt, return_tensors='pt', truncation=True, max_length=2048)
+        inputs = {key: value.to(model.device) for key, value in inputs.items()}
+        max_new_tokens = min(ABSTRACTIVE_MAX_NEW_TOKENS, max(200, int(max_length) + 100))
+        with _qwen_generate_lock, torch.inference_mode():
+            outputs = model.generate(
+                **inputs,
+                max_new_tokens=max_new_tokens,
+                do_sample=False,
+                num_beams=1,
+                pad_token_id=tokenizer.eos_token_id,
+                repetition_penalty=1.08,
+                no_repeat_ngram_size=4,
+            )
+            result = tokenizer.decode(outputs[0][inputs['input_ids'].shape[1]:],
+                                      skip_special_tokens=True)
+        return result.strip()
+    except Exception as exc:
+        print(f'[摘要模型] Qwen2.5抽象式摘要生成失败: {exc}')
+        return None
+
+
+def _clean_abstractive_summary(raw, material):
+    """清理模型输出：去掉代码块/“摘要：”前缀/换行，删掉材料里没有的模糊时间词。"""
+    text = (raw or '').strip()
+    text = re.sub(r'^```[A-Za-z]*\s*', '', text)
+    text = text.replace('```', '')
+    text = re.sub(r'^(?:会议摘要|摘要)\s*[:：]\s*', '', text)
+    # 模型常无视提示写“今日/今天”，而材料里并没有这个词——直接删掉，不留错事实
+    for word in _ABSTRACTIVE_VAGUE_TIME:
+        if word in text and word not in material:
+            text = text.replace(word, '')
+    # 模型会凭“记忆”补发布会日期（实测 116 场补了“于2023年1月18日”）；材料没有的日期短语直接删掉
+    def _drop_unsupported_date(match):
+        core = re.sub(r'^(?:于|在)?\s*', '', match.group(0))
+        # 日期本体在材料里就保留（“于”可有可无）；否则连“于/在”一起删，避免留病句
+        return match.group(0) if (match.group(0) in material or core in material) else ''
+
+    text = _ABSTRACTIVE_DATE_RE.sub(_drop_unsupported_date, text)
+    text = text.replace('\r', '').replace('\n', '')
+    text = re.sub(r'\s+', '', text)
+    text = re.sub(r'^[，,、。；;：:]+', '', text)
+    return text.strip()
+
+
+def _verify_abstractive_summary(candidate, material, full_text, max_length=300):
+    """
+    抽象式摘要的事实门。返回 (ok, reason)。
+
+    material 是模型实际看到的材料（标题 + 章节 + 覆盖要点 + 问答问题），
+    数字、时刻、机构名、评价词都以它为准；实体覆盖再对全文做一次粗检。
+    """
+    candidate = (candidate or '').strip()
+    if len(candidate) < ABSTRACTIVE_MIN_CHARS:
+        return False, '摘要过短'
+    if len(candidate) > int(max_length) + ABSTRACTIVE_LENGTH_TOLERANCE:
+        return False, '摘要过长'
+    for word in _ABSTRACTIVE_SPOKEN_WORDS:
+        if word in candidate:
+            return False, f'含口语或第一人称「{word}」'
+    for word in _ABSTRACTIVE_VAGUE_TIME:
+        if word in candidate and word not in material:
+            return False, f'时间词「{word}」材料中没有'
+    for match in _ABSTRACTIVE_SUPERLATIVE_RE.finditer(candidate):
+        if match.group(0) not in material:
+            return False, f'评价词「{match.group(0)}」材料中没有'
+    material_orgs = set(_ABSTRACTIVE_ORG_RE.findall(material))
+    for name in sorted(set(_ABSTRACTIVE_ORG_RE.findall(candidate))):
+        if name in material:
+            continue
+        # 允许“国务院新闻办→国务院新闻办公室”这类后缀扩写（宁可放过、不误伤），但必须能在材料里
+        # 找到一个≥3字的机构名作为依据；凭空出现的“中国政府新闻办公室”找不到这样的依据。
+        if any(len(org) >= 3 and (name.startswith(org) or org.startswith(name))
+               for org in material_orgs):
+            continue
+        return False, f'机构名「{name}」材料中没有'
+    audit = audit_numeric_consistency(candidate, material)
+    if not audit['ok']:
+        return False, f'数字/单位不在材料中 {audit["missing"]}'
+    if _is_hallucinated(candidate, full_text):
+        return False, '实体覆盖过低（疑似幻觉）'
+    return True, ''
+
+
+def _summarize_long_abstractive(text, digest, max_length, segments=None, title='', outline=None):
+    """长会议抽象式摘要：改写 → 清理 → 过事实门；不过门返回 None（调用方走证据式）。"""
+    try:
+        if outline is None and segments:
+            from modules import minutes_outline
+
+            outline = minutes_outline.build_outline(segments, title=title or '')
+    except Exception as exc:
+        print(f'[摘要模型] 章节大纲生成失败（仍按要点改写）: {exc}')
+        outline = None
+    material = _build_abstractive_material(title, outline, digest)
+    raw = _qwen_summarize_abstractive(material, max_length=max_length)
+    if not raw:
+        print('[摘要模型] Qwen2.5抽象式摘要无输出，改用证据式摘要')
+        return None
+    if _ABSTRACTIVE_BULLET_LINE.search(raw):
+        print('[摘要模型] 抽象式摘要输出分点/标题格式，改用证据式摘要')
+        return None
+    candidate = _clean_abstractive_summary(raw, material)
+    ok, reason = _verify_abstractive_summary(candidate, material, text, max_length=max_length)
+    if not ok:
+        print(f'[摘要模型] 抽象式摘要未过事实门（{reason}），改用证据式摘要')
+        print(f'[摘要模型] 未过门的抽象式摘要原文：{candidate[:120]}')
+        return None
+    print(f'[摘要模型] Qwen2.5抽象式摘要通过事实门：{len(candidate)} 字')
+    return candidate
+
+
 def text_models_enabled():
     """是否启用大模型生成摘要（由 config.ENABLE_TEXT_MODELS 控制）。"""
     try:
@@ -2713,7 +2903,8 @@ def text_models_enabled():
 
 
 def generate_summary(text, max_length=500, language='zh', use_model=None,
-                     keywords=None, topics=None, insights=None):
+                     keywords=None, topics=None, insights=None,
+                     segments=None, title=None):
     """
     生成会议摘要：优先使用大模型（Qwen2.5 → mT5），降级使用 TextRank
     策略：
@@ -2729,6 +2920,10 @@ def generate_summary(text, max_length=500, language='zh', use_model=None,
     insights 是 extract_meeting_insights() 的统一结构：
       - 作为大模型摘要的「结构化依据」；
       - 大模型失败/数字不一致时，用同一份决议/待办生成降级摘要。
+
+    segments / title 可选：长会议（> COVERAGE_DIGEST_LIMIT 字）在后台重写摘要时，
+    传进来就能用标题 + 章节标题 + 问答问题做「抽象式摘要」（见 _summarize_long_abstractive）；
+    不传则沿用证据式。两个参数都不影响短会议与抽取式路径。
     """
     print(f'=== generate_summary called === text length: {len(text)}')
     if not text or len(text.strip()) < 20:
@@ -2793,11 +2988,19 @@ def generate_summary(text, max_length=500, language='zh', use_model=None,
     model_summary = None
     facts = _summary_facts_from_insights(insights)
     if use_model and len(text) > COVERAGE_DIGEST_LIMIT:
-        # 长会议：全程分段时间区段要点 + 证据式摘要（每句摘要必须给出原文摘录并通过核对）
+        # 长会议：先尝试抽象式（标题 + 章节 + 覆盖要点 → 第三人称书面摘要 → 事实门），
+        # 不过门或不可用再走证据式（每句摘要必须给出原文摘录并通过核对）
         digest = _full_coverage_digest(text, sentences, limit=1300 if facts else None)
-        model_summary = _summarize_long_with_evidence(text, digest, max_length, facts)
+        try:
+            model_summary = _summarize_long_abstractive(
+                text, digest, max_length, segments=segments, title=title or '')
+        except Exception as exc:
+            print(f'[摘要模型] 抽象式摘要异常，改用证据式摘要: {exc}')
+            model_summary = None
         if not model_summary:
-            print('[摘要] 长会议证据式摘要不可用，改用抽取式摘要')
+            model_summary = _summarize_long_with_evidence(text, digest, max_length, facts)
+        if not model_summary:
+            print('[摘要] 长会议摘要不可用，改用抽取式摘要')
     elif use_model:
         # 短会议：输入就是全文（≤1600 字），沿用单次摘要；有结构化依据时略收窄 digest，
         # 避免把事实依据挤出 2048 token 的输入窗口。
@@ -2922,7 +3125,10 @@ def generate_summary(text, max_length=500, language='zh', use_model=None,
     if not summary.endswith('。') and len(summary) < max_length and len(summary) > 5:
         summary += '。'
 
-    audit = audit_numeric_consistency(summary, text)
+    # 标题是用户写/系统给的权威信息：发布会届次常只在标题里写阿拉伯数字（如“25周年”），
+    # 转写正文却是“二十五周年”。审计把标题也算进来源，避免误报。
+    audit_source = (title + '\n' + text) if title else text
+    audit = audit_numeric_consistency(summary, audit_source)
     if not audit['ok']:
         print(f'[摘要] 最终摘要仍有数字/单位不一致: {audit["missing"]}')
     print(f'=== generate_summary result ===: {summary[:200]}...')

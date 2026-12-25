@@ -300,6 +300,8 @@ def schedule_summary_refinement(meeting_id):
                     keywords=keywords or None,
                     topics=topics or None,
                     insights=insights,
+                    segments=segments,
+                    title=getattr(meeting, 'title', '') or '',
                 )
                 if not summary or not summary.strip():
                     print(f'[摘要] 会议 {meeting_id} 后台摘要无结果，保留抽取式摘要')

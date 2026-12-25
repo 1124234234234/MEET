@@ -1562,7 +1562,8 @@ def get_meeting_summary_report(meeting_id):
         analyze_topic(full_text) if full_text else [])
     summary = meeting.summary or (
         generate_summary(full_text, max_length=300, keywords=keywords, topics=topics,
-                         insights=insights) if full_text else '')
+                         insights=insights, segments=segments,
+                         title=meeting.title or '') if full_text else '')
 
     meeting_data = {
         'meeting_id': meeting.id,

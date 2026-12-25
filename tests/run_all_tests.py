@@ -225,7 +225,7 @@ def main():
     ('test_score_stability.py', 300),
     ('test_realtime_streaming.py', 300),
     ('test_minutes_extraction.py', 300),
-    ('test_summary_evidence.py', 300),
+    ('test_summary_evidence.py', 300), ('test_abstractive_summary.py', 300),
     ('test_long_diarization_refine.py', 300),
     ('test_realtime_segmentation.py', 300), ('test_summary_refinement.py', 300),
     ('test_diarization_scaling.py', 300),

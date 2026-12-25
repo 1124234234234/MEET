@@ -994,3 +994,27 @@ bge-small-zh-v1.5 句向量余弦相似度；与关键词命中（权重 10 分�
     - 116 场重写导出（md 9452B/docx 41083B/txt 9434B/pdf 285057B），含“二、会议内容”
       “三、问答回顾”，不含“附：讨论要点”；会议议题改为分章标题+答记者问。
     - 文档：README 新增“会议纪要版式重做”节、测试 26 文件；API_DOC 3.9/部署说明/技术文档 11.15。
+
+68. **长会议摘要升级：抽象式改写 + 事实门（2026-12-25）**：
+    - 背景：用户看 116 场（73 分钟发布会）纪要后反馈“这摘要生成感觉不行啊”；旧摘要为证据式
+      逐句拼原话，读起来像零散句子且带转写错字。
+    - 改法：modules/text_analyzer.py 新增 _build_abstractive_material /
+      _qwen_summarize_abstractive / _clean_abstractive_summary / _verify_abstractive_summary /
+      _summarize_long_abstractive；generate_summary 加 segments/title 参数，长会议顺序为
+      抽象式→（不过门）证据式→（仍失败）抽取式；meeting_store.schedule_summary_refinement 与
+      app.py /api/reports/meeting-summary 传 segments/title；结尾数字审计来源含标题。
+    - 事实门拦截：口语/第一人称；材料没有的模糊时间词；材料没有的“第一/最大…”评价词；
+      材料没有的机构名；数字/单位不在材料；过短/过长；_is_hallucinated 粗检。清理阶段直接删掉
+      模型凭记忆补的、材料没有的日期短语（实测给 116 补“于2023年1月18日/2024年1月20日”）。
+    - 实测 116（CPU 约 131 秒）：首轮因编造日期被拦回落旧摘要；修正提示+清理日期后 150 字通过：
+      “国务院新闻办公室举行新闻发布会，介绍中国加入世界贸易组织25周年的相关情况。会上，有关
+      负责人介绍了中国在货物贸易顺差、关税政策、对外开放等方面取得的成就，并回答了记者关于
+      中国贸易顺差问题、关税作用及中国应对措施等问题。会议强调，中国将继续坚持多边主义，维护
+      世贸组织的核心地位，推动全球经济稳定和发展。”
+    - 116 已写回：标题改为“国务院新闻办介绍中国加入世贸组织25周年新闻发布会（73分钟）”，
+      新目录 records\2026-12\2026-12-25_国务院新闻办介绍中国加入世贸组织25周年新闻发布会
+      （73分钟_116），md/docx/pdf/txt 均重新生成。
+    - 测试：新增 tests/test_abstractive_summary.py 29/29；run_all_tests 计划 27 个测试文件；
+      回归 test_summary_evidence 38/38、test_summary_refinement 9/9、test_minutes_quality 49/49、
+      test_minutes_outline 42/42、test_meeting_documents 74/74。
+    - 文档：README“摘要生成的两道防线”加第 4 条、API_DOC 6.3 说明、部署说明、技术文档 11.16。

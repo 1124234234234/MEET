@@ -1929,3 +1929,49 @@
       中国开大门越开越大、答记者问”。
     - 局限：要点直接来自 ASR 原句，只删口语不改事实，ASR 错字（“五周年/奠定了/关税思想”等）
       原样保留；问答第 2 组为中英混排、部分答句碎，后续可做翻译清理/要点改写优化。
+
+11.16 摘要生成升级：抽象式摘要 + 事实门（2026-12-25）
+    - 背景：用户看 116 场（73 分钟国新办发布会）纪要后反馈“这摘要生成感觉不行啊”。旧摘要
+      是证据式：模型只被允许拼原句摘录，读起来像零散原话，且转写错字原样带入；改用抽象式
+      改写并加事实门，仍以转写为唯一事实来源。
+    - modules/text_analyzer.py：
+      · _build_abstractive_material(title, outline, digest)：拼【会议标题】+【会议栏目（按时间顺序）】
+        +【会议关键原句…】digest + 答记者问问题（每条前 60 字、最多 6 个）；
+      · _qwen_summarize_abstractive(material, max_length)：system “你是资深会议纪要撰稿人…只输出
+        摘要正文”；greedy、repetition_penalty=1.08、no_repeat_ngram_size=4、
+        max_new_tokens≤ABSTRACTIVE_MAX_NEW_TOKENS(380)；
+      · _clean_abstractive_summary(raw, material)：去代码块/“摘要：”前缀/换行空白；删材料里没有的
+        “今日/今天/近日…”；用 _ABSTRACTIVE_DATE_RE 删除材料里没有的日期短语（保留日期本体在材料
+        里的“于/在…”，删掉的连“于/在”一起删，避免病句）；
+      · _verify_abstractive_summary(candidate, material, full_text, max_length) → (ok, reason)：
+        长度 60~max_length+40；不含 ABSTRACTIVE_SPOKEN_WORDS（我们/咱们/大家/各位/呃/谢谢）；
+        模糊时间词、评价词（第一/首个/最大/最…  ABSTRACTIVE_SUPERLATIVE_RE）须在材料；“机构名”
+        用 _ABSTRACTIVE_ORG_RE 抽取后须在材料，或与材料里某个≥3 字机构名互为前缀（允许
+        “国务院新闻办→国务院新闻办公室”）；audit_numeric_consistency(candidate, material) 必须 ok；
+        _is_hallucinated(candidate, full_text) 不过；任何一条不过返回原因；
+      · _summarize_long_abstractive(text, digest, max_length, segments=None, title='', outline=None)：
+        outline 缺省用 minutes_outline.build_outline；模型输出分点/标题（_ABSTRACTIVE_BULLET_LINE）
+        直接弃；清理→事实门→通过打印“[摘要模型] Qwen2.5抽象式摘要通过事实门：N 字”，不过返回 None；
+      · generate_summary 新增 segments/title 参数；长会议分支先抽象式（异常也兜住），None 时
+        回落 _summarize_long_with_evidence（证据式）→ 再不行退回 TextRank 抽取式；结尾数字审计
+        来源改为 (title + text)，因为发布会届次只在标题里是阿拉伯数字（如“25周年”，正文是
+        “二十五周年”），避免“最终摘要仍有数字/单位不一致: ['25周']”误报。
+    - modules/meeting_store.py 的 schedule_summary_refinement 与 app.py /api/reports/meeting-summary
+      调用 generate_summary 时传 segments=segments, title=meeting.title；其余调用兼容（默认 None）。
+    - 实测（116 场，CPU 约 131 秒，material 1519 字）：首轮模型写“…于2023年1月18日举行…”（材料
+      没有日期，凭记忆补的）→ 事实门拦 → 回落证据式 → 仍是旧摘要；提示补“不写具体日期/不点名
+      具体人名”并在清理删掉“于2024年1月20日”后，最终 150 字通过：
+      “国务院新闻办公室举行新闻发布会，介绍中国加入世界贸易组织25周年的相关情况。会上，有关
+      负责人介绍了中国在货物贸易顺差、关税政策、对外开放等方面取得的成就，并回答了记者关于
+      中国贸易顺差问题、关税作用及中国应对措施等问题。会议强调，中国将继续坚持多边主义，维护
+      世贸组织的核心地位，推动全球经济稳定和发展。”
+    - 已写回 116：标题改为“国务院新闻办介绍中国加入世贸组织25周年新闻发布会（73分钟）”，
+      目录改为 records\2026-12\2026-12-25_国务院新闻办介绍中国加入世贸组织25周年新闻发布会
+      （73分钟_116），会议纪要.md/.txt/.docx/.pdf、会议记录概要.md、会议记录全文.md 同目录。
+    - 测试：新增 tests/test_abstractive_summary.py 29/29（材料拼装、清理删编造日期/保留材料日期、
+      事实门 9 类拦截：编造机构/口语/今日/最大/改数字/过短/过长/实测坏样例、驱动返回/分点/坏机构/
+      空输出、generate_summary 长会议顺序先抽象式后证据式）；run_all_tests.py 计划加入该文件
+      （27 个测试文件）；回归：test_summary_evidence 38/38、test_summary_refinement 9/9、
+      test_meeting_documents 74/74、test_minutes_outline 42/42、test_minutes_quality 49/49。
+    - 局限：1.5B 改写仍可能有材料外的概括性表述（称“有关负责人”等）；事实门只覆盖数字/单位/机构/
+      时间/评价词/口语这类硬错误；抽取式旧错字仍在，摘要仍按带免责声明的辅助结果定位。
