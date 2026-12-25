@@ -107,8 +107,10 @@ class Config:
     # 长音频两阶段分离：第一遍粗步长聚类定人数与声纹质心，第二遍按 VAD 语音
     # 区间细粒度重新归属（边界贴合停顿），精修窗口数上限；设 0 关闭精修。
     SPEAKER_REFINE_MAX_WINDOWS = int(os.environ.get('SPEAKER_REFINE_MAX_WINDOWS', '900') or 900)
-    # 整场说话人分离超时保护（秒）：长音频含粗聚类 + 精修，默认放宽到 300s。
-    SPEAKER_DIARIZATION_TIMEOUT = int(os.environ.get('SPEAKER_DIARIZATION_TIMEOUT', '300') or 300)
+    # 整场说话人分离超时保护（秒）：长音频含粗聚类 + 精修。73 分钟发布会实测
+    # （提问者上限 12 人）约 245s，默认放宽到 480s；旧值 300s 只在 app.py 里被
+    # 误用成函数默认 180s 导致超时，现已统一读取本配置。
+    SPEAKER_DIARIZATION_TIMEOUT = int(os.environ.get('SPEAKER_DIARIZATION_TIMEOUT', '480') or 480)
 
     # ASR 热词（行业词汇增强）：空格分隔，会与知识库关键词合并后交给识别引擎，
     # 同时注册进 jieba 词典（避免「中国人寿」被切成「中国」+「人寿」）。

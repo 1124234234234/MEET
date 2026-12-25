@@ -869,6 +869,16 @@ def run_extraction(meeting_id, use_model=True):
                       f'丢弃 {result["dropped"]} 条）')
                 return {'changed': False, 'dropped': result['dropped'], **counts}
 
+            # 本线程从开始到结束要十几分钟，期间摘要/纪要改写线程可能已落库新内容：
+            # 先提交抽取结果，再把 meeting 过期重读，写文档时用最新的 summary /
+            # minutes_outline / speaker_names，而不是本线程开始时的旧值（实测 116 场
+            # 抽取线程写文档时把已改写的第 1 章要点冲回了抽取版）。
+            try:
+                db.session.commit()
+                db.session.expire(meeting)
+            except Exception:
+                db.session.rollback()
+
             from modules import minutes_writer
 
             stored = minutes_writer.write_documents(
@@ -931,7 +941,10 @@ def schedule_extraction(meeting_id, wait_for_refinement=True, delay=0.0, use_mod
                 if wait_for_refinement:
                     from modules import minutes_writer
 
-                    deadline = time.time() + 600
+                    # 长会议的分章改写本机 CPU 实测要 23 分钟（73 分钟会议，6 章），
+                    # 原先只等 10 分钟就放行，抽取线程拿到的是改写前的旧 outline。
+                    # 放宽到 1 小时；最终写文档前还会过期重读，即使超时也不会用旧数据。
+                    deadline = time.time() + 3600
                     while minutes_writer.is_refining(key) and time.time() < deadline:
                         time.sleep(0.5)
             except Exception as exc:

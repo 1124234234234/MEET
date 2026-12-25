@@ -1060,7 +1060,10 @@ bge-small-zh-v1.5 句向量余弦相似度；与关键词命中（权重 10 分�
       components={}；模型 total_score 可空（迁移 v9，生产库副本验证 95/148 行不变、FK 完整、
       可写 NULL）；纪要写「未进行合规评分（不适用）」；报表平均分只统计有评分、分布单列不适用、
       前端灰色徽章；test-analyze 加 title 并返回 applicable/scenario/scenario_label。
-    - 测试：新增 test_asr_postprocess.py 39/39、test_scenario_compliance.py 44/44；
+    - 超时修正：app.py 调用 speaker_diarization_simple 未传 timeout（默认 180s），116 重分析
+      时 1745 段嵌入 186.9s 后超时跳过（回答全并成 SPEAKER_00，只剩提问记者角色）；现
+      app.py 与 analysis_pipeline 都读取 SPEAKER_DIARIZATION_TIMEOUT（默认 300→480 秒）。
+    - 测试：新增 test_asr_postprocess.py 39/39、test_scenario_compliance.py 48/48；
       run_all_tests 30 个文件；回归 test_meeting_documents 74/74、test_database_backend 97/97、
       test_minutes_extraction 98/98、test_summary_evidence 38/38、test_abstractive_summary 29/29、
       test_outline_rewriter 42/42、test_minutes_outline 42/42、test_long_audio_stability 34/34、
@@ -1069,3 +1072,30 @@ bge-small-zh-v1.5 句向量余弦相似度；与关键词命中（权重 10 分�
       test_score_stability 10/10、test_minutes_quality 49/49、test_realtime_streaming 42/42、
       test_periodic_report 12/12、test_p0_fixes 35/35。
     - 文档：README、API_DOC、部署说明、技术文档 11.18。
+
+71. **三项能力上线实测（116 重分析）+ 后台摘要/改写/抽取三线程互相覆盖文档的修复（2026-12-25）**：
+    - 背景：三项（ASR 纠错、发布会场景、声纹上限/记者角色、合规不适用）改完并重启后，对会议 116
+      重新分析，各项真实生效情况记录如下，并暴露/修复了后台三个线程写同一份纪要文档的并发问题。
+    - 重分析结果（16:13:36 完成）：总耗时 822.7 秒；识别 398 句 574.5 秒；声纹分离 225.4 秒
+      （1745 段嵌入 186.9 秒 → 估计 8 人 39.0 秒 → 细窗口 806 个 80.1 秒 → 51 个发言段、8 个
+      说话人）；转写纠错 1 处（标题锚定“五周年→25周年”）；提问记者角色 14 个分句改标 → 参会
+      人员 16 人（发言人1~8 + 提问记者1~8）；发布场合规不适用（total_score=None，score_level=
+      不适用），纪要写「未进行合规评分（不适用）」；后台摘要：抽象式被事实门退（“2020年”不在
+      材料）→证据式 2 句（80 字）；后台分章改写：3/6 章通过（1360.8 秒），3 章退回抽取版；
+      要点抽取：丢弃 14 条、0 决定 0 要求、structured_item=0；纪要无「会议要求」「会议决定」表。
+    - 并发问题 1：改写线程只等摘要 300 秒（实测摘要约 6 分钟），16:41 用旧 300 字抽取式摘要覆盖
+      80 字证据式摘要。修复：`minutes_writer._run_refinement` 等待上限 300→1200 秒，写文档前
+      `db.session.commit(); db.session.expire(meeting)` 重读摘要。
+    - 并发问题 2：抽取线程只等改写 600 秒（实测 1360.8 秒），16:45 用旧 outline 把已改写的
+      「发布会开场」冲回抽取版。修复：`minutes_extractor.schedule_extraction` 等待上限
+      600→3600 秒；`run_extraction` 写文档前 `db.session.commit(); db.session.expire(meeting)`。
+    - 并发问题 3（防患）：`meeting_store.schedule_summary_refinement` 摘要提交后 `expire` meeting，
+      避免摘要线程刷新文档时用旧 minutes_outline。
+    - 测试：`tests/test_outline_rewriter.py` 新增 2 个并发回归（独立 sqlite3 连接模拟另一线程在
+      改写/抽取期间写库），42→51 项通过；回归 test_scenario_compliance 48/48、test_asr_postprocess
+      39/39、test_minutes_quality 49/49、test_meeting_documents 74/74、test_minutes_extraction
+      98/98、test_summary_evidence 38/38、test_summary_refinement 9/9。
+    - 最终 116 文件（16:48）：会议纪要.md 8131B / .txt 8121B / .docx 40268B / .pdf 252988B。
+    - 局限：3 章抽取版仍带 ASR 错字/误听（如“体制与成员”抽取版把“不是权宜之计”听成“是权宜
+      之计”）；1.5B 模型 evidence 多为转述、核对会拒掉部分可用改写；本轮未重跑全部 30 个测试文件。
+    - 文档：README（长会议分章要点节）、部署说明、技术文档 11.19、本节。

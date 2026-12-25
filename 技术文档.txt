@@ -2069,7 +2069,12 @@
         inapplicable_meetings、recommendations 仅在 avg_score 非空时按分数段给建议、
         _get_score_html 与前端 getScoreClass/列表/详情对不适用显示灰色「不适用」；
         reanalyze_meetings、meeting_store 摘要/合规摘要链路对 None 安全。
-    - 测试：新增 tests/test_asr_postprocess.py 39/39、tests/test_scenario_compliance.py 44/44；
+    - 声纹分离超时修正：app.py 原先 speaker_diarization_simple(audio_path, title=...) 未传
+      timeout → 函数默认 180s；116 重分析日志：1745 段嵌入 186.9s 后 [说话人分离] 超时（180s），
+      跳过 → 仅剩 SPEAKER_00(384 段) + 按问答改标的提问记者1..8(共14段)。现 app.py 与
+      analysis_pipeline 都读取 Config.SPEAKER_DIARIZATION_TIMEOUT（默认 300→480 秒，环境变量
+      可覆盖）；测试 test_scenario_compliance 新增 4 项挂钩检查（44→48 项）。
+    - 测试：新增 tests/test_asr_postprocess.py 39/39、tests/test_scenario_compliance.py 48/48；
       run_all_tests 计划追加两文件（共 30 个）；回归 test_compliance 4/4、test_score_stability 10/10、
       test_minutes_quality 49/49、test_realtime_streaming 42/42、test_periodic_report 12/12、
       test_p0_fixes 35/35、test_meeting_documents 74/74、test_database_backend 97/97、
@@ -2081,3 +2086,57 @@
       1.5B 模型与 ASR 的听写错字（如“五周年”“财政部关税思想”）仍需人工校对或换更大模型；
       发布会说话人上限提高后声纹簇增多，记者角色依靠问答结构而非声纹身份；非发布会合规
       知识库仍按通用场景评分。
+
+11.19 三项上线实测与后台并发写文档修复（2026-12-25 16:xx）
+    - 实测对象：会议 116（国新办加入世贸组织 25 周年发布会，73 分钟源音频，有效语音 57:58）。
+      重启服务（加载口径修复、场景门控等新代码）后重新分析：
+      · 总耗时 822.7 秒（识别 398 句 574.5 秒）；
+      · 声纹分离 225.4 秒：一阶段嵌入 186.9 秒（1745 段）→ select 39.0 秒（估计 8 人）→ 细窗口
+        806 个 80.1 秒 → 输出 51 个发言段、8 个说话人；SPEAKER_MAX_SPEAKERS_PRESS=12 生效，
+        SPEAKER_DIARIZATION_TIMEOUT=480 生效（不再像首次 180 秒超时被取消）；
+      · 转写纠错：标题数字锚定 1 处「介绍中国加入世贸组织五周年→25周年」；发言人数 8 人；
+      · 提问记者角色：apply_press_qa_roles 用问答结构把 14 个提问分句改标为 提问记者1~8，
+        与 8 个声纹说话人合计「参会人员 16 人：发言人1~8 + 提问记者1~8」；会议议题为分章标题
+        「发布会开场、开放与市场、外贸与世贸组织、中国开大门越开越大、答记者问」；
+      · 合规：发布会场景不适用（applicable=False，total_score=None，score_level=不适用），
+        纪要附录写「本次会议未进行合规评分（不适用）」，无 0 分/分项；趋势报表不计入平均分；
+      · 后台摘要：抽象式被事实门拦下（数字/单位不在材料中 ['2020年']）→ 证据式 2 句通过、丢弃
+        1 句、引用原文 144 字 → 摘要 80 字（「李成先生，请他为大家介绍中国加入世贸组织25周年有关
+        情况。中国入市二十五年来，已经成为全球贸易体系的参与者，就是美国盟人员批评中国的一些
+        补贴以及产能过度的问题。」）；
+      · 后台分章改写：3/6 章通过原文核对（发布会开场 1 条 / 开放与市场 1 条 / 外贸与世贸组织
+        2 条），3 章退回抽取版（中国开大门越开越大 / 体制与成员 / 经济与开放），用时 1360.8 秒；
+      · 要点抽取（严格语义门）：丢弃 14 条、决定 0 条、要求 0 条，structured_item=0；
+        纪要为「一、会议摘要 / 二、会议内容（六章）/ 三、问答回顾（8 问）/ 附：合规检查结果」，
+        没有「会议要求」「会议决定」章节；
+      · 最终文件（16:48）：会议纪要.md 8131B、会议纪要.txt 8121B、会议纪要.docx 40268B、
+        会议纪要.pdf 252988B；会议记录全文.md 43427B、会议记录概要.md 2205B。
+    - 后台并发写文档修复（实测 116 暴露的三个线程互相覆盖文档）：
+      · 现象 1：API 摘要已是 80 字证据式，但 16:41 的文档回到 300 字抽取式。原因
+        minutes_writer._run_refinement 等摘要线程只等 300 秒（长会议摘要约 6 分钟），超时后
+        改写线程拿自己开头加载的旧 summary 写文档。修复：deadline 300→1200 秒；并在
+        `if not body and not rewritten_done: return` 之后写文档之前
+        `db.session.commit(); db.session.expire(meeting)`（提交 minutes_outline 并把 meeting
+        过期重读，用库里最新 summary），异常时 rollback。
+      · 现象 2：16:45 抽取线程写文档时把已改写的「发布会开场」冲回抽取版（只有 2/3 章改写）。
+        原因 schedule_extraction 等改写只等 600 秒，而改写实测 1360.8 秒；抽取线程超时放行后
+        用旧 minutes_outline 写了文档。修复：等待上限 600→3600 秒；run_extraction 在
+        `if not changed: return` 之后、write_documents 之前 `db.session.commit();
+        db.session.expire(meeting)`，异常 rollback。
+      · 现象 3（防患）：摘要线程 finish 时改写线程可能已落库新 minutes_outline → 在
+        modules/meeting_store.py schedule_summary_refinement 的 `meeting.summary=...;
+        _db.session.commit()` 之后加 `_db.session.expire(meeting)`。
+      · 回归测试：tests/test_outline_rewriter.py 新增 test_refinement_uses_latest_summary
+        （伪改写函数里用独立 sqlite3 连接 UPDATE meeting.summary，模拟摘要线程写入；检查刷新
+        文档用新摘要、不含旧摘要、保留改写要点）与
+        test_extraction_refresh_keeps_rewritten_outline（fake extract_structured_items 里用
+        独立 sqlite3 连接写 minutes_outline；检查抽取写出的文档含改写要点/不含旧抽取句/含行动项），
+        42→51 项全部通过。
+    - 回归（本次改动后全跑）：test_scenario_compliance 48/48、test_asr_postprocess 39/39、
+      test_minutes_quality 49/49、test_meeting_documents 74/74、test_minutes_extraction 98/98、
+      test_summary_evidence 38/38、test_summary_refinement 9/9、test_outline_rewriter 51/51。
+    - 局限：退回抽取版的 3 章仍带 ASR 错字/误听（如「中国来说，维护贸易体制从来是权宜之计，而是
+      长期的再选择」原文丢了“不”），抽取版不等于人工校对；1.5B 模型的 evidence 多为转述，核对会
+      拒绝部分可用改写；本小节只列相关回归，未在改文档时重跑全部 30 个测试文件。
+    - 文档：README（长会议分章要点节更新为 51 项 + 最新 3/6、22.7 分钟 + 并发修复 + 最终版）、
+      部署说明同步、技术文档本节、功能检验报告 #71。

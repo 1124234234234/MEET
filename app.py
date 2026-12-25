@@ -438,8 +438,15 @@ def _process_meeting_async(meeting_id, audio_path, enable_diarization, enable_co
                 # 说话人分离必须用原始音频：预处理（降噪/语音增强）会改变频谱包络，
                 # 而声纹特征恰恰依赖频谱包络，实测在预处理后音频上 2 人会并成 1 人
                 # （混淆率 3.55% -> 38.53%）。预处理只用于提升识别质量。
+                # 与 analysis_pipeline 一样使用全局超时配置：函数默认 180s，对 70+ 分钟
+                # 长会议（含粗聚类 + 精修）不够，会让声纹分离被取消、所有回答并成一人。
+                try:
+                    from config import Config as _DiarCfg
+                    _diar_timeout = int(getattr(_DiarCfg, 'SPEAKER_DIARIZATION_TIMEOUT', 480) or 480)
+                except Exception:
+                    _diar_timeout = 480
                 speaker_segments = speaker_diarization.speaker_diarization_simple(
-                    audio_path, title=meeting_title)
+                    audio_path, timeout=_diar_timeout, title=meeting_title)
                 print(f'Meeting {meeting_id}: 说话人分离耗时 {_time.time()-t0:.1f}s')
             except Exception as exc:
                 print(f'Meeting {meeting_id}: 说话人分离失败: {exc}')

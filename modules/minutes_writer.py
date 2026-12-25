@@ -1112,12 +1112,13 @@ def schedule_refinement(meeting_id, delay=0.0):
             pass
         # 摘要（会议梗概）和纪要正文共用同一个本地大模型，串行执行。先等摘要优化
         # 结束再改写纪要：用户最先看到、最关心的是梗概，约 1 分钟先出；否则两个
-        # 线程抢锁顺序不定，梗概可能被排在纪要后面多等一分钟。最多等 5 分钟，
+        # 线程抢锁顺序不定，梗概可能被排在纪要后面多等一分钟。长会议摘要（抽象式
+        # 候选 + 证据式回退）本机 CPU 要 5~7 分钟，所以等待上限放到 20 分钟；
         # 摘要线程异常退出时 pending 标记会在 finally 清掉，不会卡死这里。
         try:
             from modules import meeting_store as _meeting_store
 
-            deadline = time.time() + 300
+            deadline = time.time() + 1200
             while _meeting_store.is_summary_pending(meeting_id) and time.time() < deadline:
                 time.sleep(0.5)
         except Exception as exc:
@@ -1199,6 +1200,15 @@ def schedule_refinement(meeting_id, delay=0.0):
                 if not body and not rewritten_done:
                     print(f'[纪要] 会议 {meeting_id} 后台改写没有结果，保留规则版')
                     return
+
+                # 摘要线程可能在本线程改写期间才结束（或等待超时）。先提交本次改写
+                # 结果，再让 meeting 过期重读，确保写文档用的是库里最新的摘要，而不是
+                # 本线程开始时加载的旧抽取式摘要（实测 116 场出现过文档摘要回退）。
+                try:
+                    db.session.commit()
+                    db.session.expire(meeting)
+                except Exception:
+                    db.session.rollback()
 
                 report = ComplianceReport.query.filter_by(meeting_id=meeting_id).first()
                 compliance = None

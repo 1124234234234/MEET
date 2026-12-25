@@ -316,6 +316,12 @@ def schedule_summary_refinement(meeting_id):
                     return
                 meeting.summary = summary.strip()
                 _db.session.commit()
+                try:
+                    # 摘要生成期间纪要改写线程可能已落库新的分章要点：过期重读，
+                    # 刷新文档时用库里最新的 minutes_outline 等字段。
+                    _db.session.expire(meeting)
+                except Exception:
+                    pass
 
                 # 摘要变了：刷新会议文档（会议纪要 / 会议记录概要等）
                 try:

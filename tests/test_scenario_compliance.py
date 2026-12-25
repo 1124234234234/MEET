@@ -221,11 +221,30 @@ def test_inapplicable_consumers():
            row.to_dict()['total_score'] is None and row.to_dict()['score_level'] == '不适用')
 
 
+def test_diarization_timeout_hooked():
+    """上传分析入口必须使用全局超时配置（曾误用函数默认 180s，73 分钟发布会声纹分离被取消）。"""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    record('全局说话人分离超时 ≥ 300s（容纳长会议粗聚类+精修）',
+           int(getattr(Config, 'SPEAKER_DIARIZATION_TIMEOUT', 0) or 0) >= 480,
+           str(getattr(Config, 'SPEAKER_DIARIZATION_TIMEOUT', None)))
+    src = open(os.path.join(root, 'app.py'), encoding='utf-8').read()
+    record('app.py 调用 speaker_diarization_simple 时传入配置超时',
+           'timeout=_diar_timeout' in src and 'SPEAKER_DIARIZATION_TIMEOUT' in src)
+    pipe = open(os.path.join(root, 'modules', 'analysis_pipeline.py'), encoding='utf-8').read()
+    record('analysis_pipeline 同样使用 SPEAKER_DIARIZATION_TIMEOUT',
+           'timeout=diarization_timeout' in pipe and 'SPEAKER_DIARIZATION_TIMEOUT' in pipe)
+    from modules import speaker_diarization as sd
+    record('speaker_diarization_simple 支持 title + timeout 形参',
+           'title' in sd.speaker_diarization_simple.__code__.co_varnames
+           and 'timeout' in sd.speaker_diarization_simple.__code__.co_varnames)
+
+
 if __name__ == '__main__':
     test_scenario_detection()
     test_speaker_limit()
     test_press_qa_roles()
     test_compliance_gate()
     test_inapplicable_consumers()
+    test_diarization_timeout_hooked()
     print(f'\n结果: {passed}/{passed + failed} 通过')
     sys.exit(0 if failed == 0 else 1)

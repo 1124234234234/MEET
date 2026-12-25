@@ -302,6 +302,135 @@ def test_background_refinement():
         outline_rewriter.rewrite_chapters = original
 
 
+def test_refinement_uses_latest_summary():
+    print('\n[8] 改写期间摘要线程写入新摘要：刷新文档必须用库里最新值')
+    import sqlite3
+    from app import app
+    from database import db
+    from models import Meeting, Transcription
+    from modules import minutes_writer, outline_rewriter
+
+    with app.app_context():
+        meeting = Meeting(title='改写与摘要并发测试', status='finished', duration=116,
+                          summary='旧抽取式摘要：本次会议围绕工作汇报展开。',
+                          keywords='[]', topics='[]', decisions='[]', action_items='[]',
+                          speaker_names='{}', minutes_body=None)
+        db.session.add(meeting)
+        db.session.commit()
+        for item in LONG:
+            db.session.add(Transcription(meeting_id=meeting.id, speaker=item['speaker'],
+                                         text=item['text'], start_time=item['start_time'],
+                                         end_time=item['end_time'], confidence=1.0, language='zh'))
+        db.session.commit()
+        meeting_id = meeting.id
+
+    new_summary = '后台摘要线程后来写入的新摘要：中国持续推进高水平对外开放。'
+    db_path = os.path.join(_TMP, 'test.db')
+
+    def fake_rewrite(transcriptions, outline_arg, use_model=True):
+        # 模拟摘要线程在本线程改写期间结束：用另一条 SQLite 连接把新摘要写进库，
+        # 改写线程自己会话里的 meeting 对象仍拿着旧摘要（与 116 场实测一致）。
+        con = sqlite3.connect(db_path)
+        try:
+            con.execute('UPDATE meeting SET summary=? WHERE id=?', (new_summary, meeting_id))
+            con.commit()
+        finally:
+            con.close()
+        chapters = [{'start': ch['start'], 'end': ch['end'], 'title': ch['title'],
+                     'bullets': [{'text': '模型改写要点：中方持续推进高水平对外开放。',
+                                  'time': ch['start'], 'time_text': '00:00'}]}
+                    for ch in outline_arg['chapters']]
+        return {'chapters': chapters, 'total': len(chapters), 'rewritten': len(chapters), 'fallback': 0}
+
+    original = outline_rewriter.rewrite_chapters
+    outline_rewriter.rewrite_chapters = fake_rewrite
+    try:
+        ok = minutes_writer.schedule_refinement(meeting_id)
+        record('并发场景后台任务已排入', ok is True)
+        deadline = time.time() + 60
+        done = False
+        path = ''
+        while time.time() < deadline:
+            with app.app_context():
+                db.session.expire_all()
+                m = Meeting.query.get(meeting_id)
+                if m and m.minutes_outline and not minutes_writer.is_refining(meeting_id):
+                    path = os.path.join(m.documents_dir or '', '会议纪要.md')
+                    done = True
+                    break
+            time.sleep(0.3)
+        record('改写完成并落库', done)
+        text = open(path, encoding='utf-8').read() if path and os.path.exists(path) else ''
+        record('文档摘要为最新（后台摘要线程）', new_summary in text)
+        record('文档摘要不再是旧抽取式', '旧抽取式摘要' not in text)
+        record('文档同时包含改写后的分章要点', '模型改写要点' in text)
+    finally:
+        outline_rewriter.rewrite_chapters = original
+
+
+def test_extraction_refresh_keeps_rewritten_outline():
+    print('\n[9] 抽取线程写文档前重读：不能把已改写章节冲回抽取版')
+    import sqlite3
+    from app import app
+    from database import db
+    from models import Meeting, Transcription
+    from modules import minutes_extractor, minutes_outline
+
+    with app.app_context():
+        meeting = Meeting(title='抽取与改写并发测试', status='finished', duration=116,
+                          summary='旧摘要。', keywords='[]', topics='[{"topic":"对外开放"}]',
+                          decisions='[]', action_items='[]', speaker_names='{}', minutes_body=None)
+        db.session.add(meeting)
+        db.session.commit()
+        for item in LONG:
+            db.session.add(Transcription(meeting_id=meeting.id, speaker=item['speaker'],
+                                         text=item['text'], start_time=item['start_time'],
+                                         end_time=item['end_time'], confidence=1.0, language='zh'))
+        db.session.commit()
+        meeting_id = meeting.id
+        segments = [t.to_dict() for t in Transcription.query.filter_by(meeting_id=meeting_id)
+                    .order_by(Transcription.start_time).all()]
+        outline = minutes_outline.build_outline(segments)
+
+    stored_outline = {'version': 1, 'chapters': [
+        {'start': ch['start'], 'end': ch['end'], 'title': ch['title'],
+         'bullets': [{'text': '模型改写要点：中方持续推进高水平对外开放。',
+                      'time': ch['start'], 'time_text': '00:00'}]}
+        for ch in outline['chapters']]}
+    db_path = os.path.join(_TMP, 'test.db')
+
+    def fake_extract(segments_arg, use_model=True):
+        # 模拟抽取期间改写线程提交了 minutes_outline（另一条 SQLite 连接）
+        con = sqlite3.connect(db_path)
+        try:
+            con.execute('UPDATE meeting SET minutes_outline=? WHERE id=?',
+                        (json.dumps(stored_outline, ensure_ascii=False), meeting_id))
+            con.commit()
+        finally:
+            con.close()
+        return {'decisions': [],
+                'actions': [{'task': '测试行动项：周五前提交材料。', 'owner': '', 'deadline': '',
+                             'speaker': 'SPEAKER_00', 'time': 1.0, 'evidence': '原文'}],
+                'dropped': 0, 'chunks': 1, 'invalid_chunks': 0}
+
+    original_extract = minutes_extractor.extract_structured_items
+    minutes_extractor.extract_structured_items = fake_extract
+    try:
+        result = minutes_extractor.run_extraction(meeting_id)
+        record('抽取已运行并替换了规则版', bool(result) and result.get('changed') is True)
+        with app.app_context():
+            db.session.expire_all()
+            m = Meeting.query.get(meeting_id)
+            path = os.path.join(m.documents_dir or '', '会议纪要.md')
+        text = open(path, encoding='utf-8').read() if path and os.path.exists(path) else ''
+        record('抽取后文档含模型改写要点（未被冲回抽取版）',
+               '模型改写要点：中方持续推进高水平对外开放。' in text)
+        record('抽取后的文档不含旧的抽取版要点', '欢迎出席今天的新闻发布会' not in text)
+        record('抽取的行动项已写入文档', '测试行动项' in text)
+    finally:
+        minutes_extractor.extract_structured_items = original_extract
+
+
 def test_negation_guard():
     print('\n[7] 极性（否定词）核对：不得把原文的意思说反')
     from modules import outline_rewriter as ow
@@ -338,7 +467,8 @@ def main():
     print('=' * 68)
     for func in (test_clean_point_and_meta, test_apply_rewritten_points, test_parse_and_prompt,
                  test_rewrite_guard, test_writer_uses_rewritten, test_background_refinement,
-                 test_negation_guard):
+                 test_negation_guard, test_refinement_uses_latest_summary,
+                 test_extraction_refresh_keeps_rewritten_outline):
         try:
             func()
         except Exception as exc:
