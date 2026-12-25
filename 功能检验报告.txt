@@ -1018,3 +1018,26 @@ bge-small-zh-v1.5 句向量余弦相似度；与关键词命中（权重 10 分�
       回归 test_summary_evidence 38/38、test_summary_refinement 9/9、test_minutes_quality 49/49、
       test_minutes_outline 42/42、test_meeting_documents 74/74。
     - 文档：README“摘要生成的两道防线”加第 4 条、API_DOC 6.3 说明、部署说明、技术文档 11.16。
+
+69. **长会议分章要点模型改写 + 否定词极性核对（2026-12-25）**：
+    - 需求：用户 m07411「按你建议来」——旧版「二、会议内容」要点是硬截 72 字原句（半句话、
+      串场句、口语和 ASR 错字）；改为按章让 Qwen 改写并核原文，先备份
+      （backup\voice-reco_backup_20261225_1423.zip + meeting_analysis_20261225_1423.db + tag
+      backup-before-outline-rewrite-20261225）。
+    - 新增 modules/outline_rewriter.py：rewrite_chapters 逐章提示模型输出 2~4 条要点 + evidence
+      原文摘录；_parse_points_json 容错（模型偶发漏键名引号、围栏、尾逗号、中文引号）；
+      _accept_points 复用证据核对（摘录可定位、数字/时刻在摘录内、重合度≥0.15、8~220 字）并过滤
+      编号/串场句/问句/口语/第一人称/重复；新增 _negation_conflict 极性核对（要点与摘录“有无
+      否定词”不一致即丢弃；排除 不错/不仅/不断/不少/不久/不管、未来、无论/无疑/无锡、非常、差别
+      等误命中）。整章没有可用条目则回退抽取版。
+    - modules/minutes_outline.py：≤120 字整句不再硬切；排除「上升到第二问…」串场句；
+      apply_rewritten_points 按 start/end 套用；模型迁移 v8 加 meeting.minutes_outline 列；
+      minutes_writer 对有分章结构的会议在后台跑改写并在文档套用，文末注明来源。
+    - 实测 116：第 1 次 0/6 章（漏引号解析失败，426.9s）→ 容错后 3/6 章（525.9s）→ 发现
+      「体制与成员」被写成“是权宜之举，而非长期选择”（原文转写已丢“不”）→ 加极性核对清掉该章；
+      最终 2/6 章改写通过（3 条要点）、4 章抽取版（约 8.8 分钟）。
+    - 测试：新增 tests/test_outline_rewriter.py 42/42（伪模型 + 4 条真实极性样例）；回归
+      test_minutes_outline 42/42、test_minutes_quality 49/49、test_meeting_documents 74/74；
+      run_all_tests 计划 28 个测试文件。文档：README、技术文档 11.17、部署说明。
+    - 局限：1.5B 的 evidence 常为转述，核对拒掉不少可用改写；ASR 错字仍在；文档预览轮询只看
+      summary_pending/extract_pending，不含 outline 改写状态。

@@ -42,6 +42,8 @@ _MEETING_COLUMNS = [
     ('recorder', 'TEXT'),
     # 归纳好的纪要正文（JSON 列表）
     ('minutes_body', 'TEXT'),
+    # 长会议分章要点的模型改写结果（JSON）
+    ('minutes_outline', 'TEXT'),
     # 人工给说话人起的名字（JSON 对象）
     ('speaker_names', 'TEXT'),
     # 人工确认纪要要点的时间

@@ -29,6 +29,9 @@ class Meeting(db.Model):
     # 归纳好的纪要正文条目（JSON 列表，分析时由大模型+规则生成并缓存，
     # 重新生成文档时直接复用，不再重复跑模型）
     minutes_body = db.Column(db.Text)
+    # 长会议纪要分章要点的模型改写结果（JSON：{"version":1,"chapters":[...]}）；
+    # 只有通过原文核对的章节才写入，未写入的章节用抽取版要点
+    minutes_outline = db.Column(db.Text)
     # 人工给说话人起的名字（JSON 对象：{"SPEAKER_00": "张经理"}）
     speaker_names = db.Column(db.Text)
     # 人工确认纪要要点（决定/要求/负责人）的时间；未确认为 NULL

@@ -25,6 +25,9 @@ MIN_ENUM_CHAPTER_CHARS = 100
 MAX_CHAPTER_CHARS = 560
 MAX_CHAPTERS = 10
 MAX_BULLET_CHARS = 72
+# 整句保留上限：抽取版要点不再从词中间硬切（旧版到 72 字就切，会出现「……世界第。」）
+MAX_BULLET_KEEP_CHARS = 120
+MAX_BULLET_HARD_CHARS = 150
 MIN_BULLET_CHARS = 12
 MIN_QA_ANSWER_CHARS = 60
 
@@ -148,10 +151,21 @@ def clean_point(text, max_chars=MAX_BULLET_CHARS):
     if not text:
         return ''
     if _char_len(text) > max_chars:
-        cut = text[:max_chars + 1]
-        # 优先在标点处截断，其次硬截
-        match = re.search(r'^(.{20,%d}?)[，,；;。！？]' % max_chars, cut)
-        text = (match.group(1) if match else text[:max_chars]).rstrip('，,、；; ') + '…'
+        # 2026-12-25：整句保留到 MAX_BULLET_KEEP_CHARS，不再从词中间硬切；
+        # 超过才在句末/逗号处截断，最后才用硬上限。
+        if _char_len(text) <= MAX_BULLET_KEEP_CHARS:
+            pass
+        else:
+            head = text[:MAX_BULLET_HARD_CHARS + 1]
+            end = max(head.rfind(p) for p in '。！？；')
+            if end >= max(16, max_chars // 2):
+                text = head[:end + 1].rstrip()
+            else:
+                cut = max(head.rfind(p) for p in '，,、；;')
+                if cut >= max(16, max_chars // 2):
+                    text = text[:cut].rstrip('，,、；; ') + '…'
+                else:
+                    text = text[:MAX_BULLET_HARD_CHARS].rstrip('，,、；; ') + '…'
     if not text.endswith(('。', '！', '？', '…', '；', ')')):
         text += '。'
     return text
@@ -258,6 +272,12 @@ _TITLE_STOP = {
 # 发布会开场：主持词/发布人介绍（不当作正文章节主题）
 _PRESS_INTRO = re.compile(r'发布会|新闻办|新闻发布|记者朋友|各位记者|媒体朋友')
 
+# 问答串场句（不是会议内容要点）：「上升到第二问，根据海关总署的统计…」
+_META_POINT = re.compile(
+    r'^(?:上升|说|讲|回|转|进入|来)?到?第[一二三四五六七八九十]+(?:个)?(?:问|问题)[，,。：:]?'
+    r'|^(?:下面|接下来|现在)[，,]?(?:我们)?(?:请|有请|进入|开始)'
+)
+
 
 def _intro_title(text):
     if _PRESS_INTRO.search(text or ''):
@@ -272,6 +292,8 @@ def _is_point_candidate(sentence):
     if _CHATTER.match(text):
         return False
     if _CLOSING.search(text):
+        return False
+    if _META_POINT.match(text):
         return False
     if _ANSWER_START.match(text) or _ANSWER_LEAD.match(text):
         # 回答的开场白不是要点；但「首先，…」这种带实质内容的列举句可以
@@ -581,3 +603,55 @@ def build_agenda(outline, topics=None, keywords=None, limit=5):
         if name and name not in agenda:
             agenda.append(name)
     return agenda[:limit]
+
+
+def apply_rewritten_points(outline, stored):
+    """把后台模型改写并核对过的分章要点套回刚构建的 outline。
+
+    stored 形如 {"version": 1, "chapters": [{"start":..,"end":..,"title":..,
+    "bullets":[{"text":..,"time":..}]}]}。按 start/end（误差 ≤0.05s）匹配章节，
+    匹配到且 bullets 非空才替换；未匹配的章节保留抽取版。
+    返回 (outline, 被替换的章节数)。不修改入参。
+    """
+    result = dict(outline or {})
+    stored_chapters = (stored or {}).get('chapters') if isinstance(stored, dict) else None
+    if not stored_chapters or not result.get('chapters'):
+        return result, 0
+    replaced = 0
+    new_chapters = []
+    for chapter in result.get('chapters') or []:
+        target = None
+        for item in stored_chapters:
+            if not isinstance(item, dict):
+                continue
+            try:
+                ds = abs(float(item.get('start')) - float(chapter.get('start')))
+                de = abs(float(item.get('end')) - float(chapter.get('end')))
+            except (TypeError, ValueError):
+                continue
+            if ds <= 0.05 and de <= 0.05:
+                target = item
+                break
+        bullets = target.get('bullets') if target else None
+        valid = []
+        for point in bullets or []:
+            if not isinstance(point, dict):
+                continue
+            text = str(point.get('text') or '').strip()
+            if not text:
+                continue
+            entry = {'text': text}
+            if point.get('time') is not None:
+                entry['time'] = point['time']
+            if point.get('time_text') is not None:
+                entry['time_text'] = point['time_text']
+            valid.append(entry)
+        if valid:
+            new_chapter = dict(chapter)
+            new_chapter['bullets'] = valid
+            new_chapters.append(new_chapter)
+            replaced += 1
+        else:
+            new_chapters.append(chapter)
+    result['chapters'] = new_chapters
+    return result, replaced

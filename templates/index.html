@@ -925,6 +925,7 @@
         }
 
         let docPreviewState = {meetingId: null, order: [], index: 0, contents: {}, directory: ''};
+        let docPreviewWatchTimer = null;
 
         async function openDocPreview(meetingId, kind) {
             const modal = document.getElementById('doc-preview-modal');
@@ -949,6 +950,7 @@
                 const start = docPreviewState.order.indexOf(kind);
                 docPreviewState.index = start >= 0 ? start : 0;
                 renderDocPreview();
+                watchDocPreviewPending(meetingId);
             } catch (error) {
                 body.innerHTML = `<p style="color:#ff4d4f;">加载失败：${escapeHtml(error.message || error)}</p>`;
             }
@@ -982,6 +984,43 @@
 
         function closeDocPreview() {
             document.getElementById('doc-preview-modal').classList.remove('show');
+        }
+
+        function watchDocPreviewPending(meetingId) {
+            // 打开预览时后台可能还在做摘要改写 / 要点抽取 / 分章要点改写（长会议要十几分钟）：
+            // 每 6 秒查一次，等后台都结束后静默刷新当前预览，用户不用关掉重开。
+            const mid = String(meetingId);
+            if (docPreviewWatchTimer) clearInterval(docPreviewWatchTimer);
+            let tries = 0;
+            let sawPending = false;
+            const timer = setInterval(async () => {
+                tries++;
+                const stillOpen = document.getElementById('doc-preview-modal').classList.contains('show')
+                    && String(docPreviewState.meetingId) === mid;
+                if (tries > 400 || !stillOpen) {
+                    clearInterval(timer);
+                    if (docPreviewWatchTimer === timer) docPreviewWatchTimer = null;
+                    return;
+                }
+                try {
+                    const resp = await fetch(`${API_BASE}/meetings/${meetingId}`);
+                    if (!resp.ok) return;
+                    const data = (await resp.json()).data || {};
+                    if (data.summary_pending || data.extract_pending) {
+                        sawPending = true;
+                        return;
+                    }
+                    clearInterval(timer);
+                    if (docPreviewWatchTimer === timer) docPreviewWatchTimer = null;
+                    if (!sawPending) return;
+                    if (document.getElementById('doc-preview-modal').classList.contains('show')
+                            && String(docPreviewState.meetingId) === mid) {
+                        const kind = docPreviewState.order[docPreviewState.index] || 'minutes';
+                        openDocPreview(Number(meetingId), kind);
+                    }
+                } catch (e) { /* 忽略单次失败，下次再试 */ }
+            }, 6000);
+            docPreviewWatchTimer = timer;
         }
 
         async function revealDocuments(meetingId) {
@@ -2276,7 +2315,7 @@
             if (confirmed) {
                 flag = '<span style="background:#f6ffed; color:#389e0d; border:1px solid #b7eb8f; border-radius:10px; padding:2px 10px; font-size:12px;">✔ 已人工确认</span>';
             } else if (extractPending) {
-                flag = '<span style="background:#e6f4ff; color:#1677ff; border:1px solid #91caff; border-radius:10px; padding:2px 10px; font-size:12px;">⏳ AI 正在抽取决定 / 要求 / 负责人（约 2~4 分钟）…</span>';
+                flag = '<span style="background:#e6f4ff; color:#1677ff; border:1px solid #91caff; border-radius:10px; padding:2px 10px; font-size:12px;">⏳ AI 正在后台整理要点并抽取决定 / 要求（长会议约需几分钟到十几分钟）…</span>';
             } else {
                 flag = '<span style="background:#fff7e6; color:#d46b08; border:1px solid #ffd591; border-radius:10px; padding:2px 10px; font-size:12px;">AI 抽取，待人工确认</span>';
             }
@@ -2541,7 +2580,7 @@
                 tries++;
                 const modalOpen = document.getElementById('detail-modal').classList.contains('show');
                 const editorOpen = document.getElementById('minutes-editor-modal').classList.contains('show');
-                if (tries > 80 || !modalOpen || modalMeetingId !== mid || editorOpen) {
+                if (tries > 400 || !modalOpen || modalMeetingId !== mid || editorOpen) {
                     clearInterval(timer);
                     if (minutesWatchTimer === timer) minutesWatchTimer = null;
                     return;

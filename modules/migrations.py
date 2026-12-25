@@ -24,7 +24,7 @@ from sqlalchemy import inspect, text
 
 from database import db
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 # 与历史 meeting_store.ensure_schema() 完全一致的列（老库兼容）
 _LEGACY_MEETING_COLUMNS = [
@@ -36,6 +36,7 @@ _LEGACY_MEETING_COLUMNS = [
     ('host', 'TEXT'),
     ('recorder', 'TEXT'),
     ('minutes_body', 'TEXT'),
+    ('minutes_outline', 'TEXT'),
     ('speaker_names', 'TEXT'),
     ('minutes_confirmed_at', 'DATETIME'),
 ]
@@ -169,6 +170,13 @@ def _m7_fix_risk_advisory():
     db.session.commit()
 
 
+def _m8_add_minutes_outline():
+    """2026-12-25：长会议分章要点的模型改写结果（minutes_outline）字段。"""
+    if not _table_exists('meeting'):
+        return
+    _add_columns('meeting', [('minutes_outline', 'TEXT')])
+
+
 MIGRATIONS = [
     (1, 'legacy_meeting_columns', _m1_legacy_meeting_columns),
     (2, 'meeting_org_columns', _m2_meeting_org_columns),
@@ -177,6 +185,7 @@ MIGRATIONS = [
     (5, 'backfill_compliance_risks', _m5_backfill_compliance_risks),
     (6, 'default_settings', _m6_default_settings),
     (7, 'fix_risk_advisory', _m7_fix_risk_advisory),
+    (8, 'add_minutes_outline', _m8_add_minutes_outline),
 ]
 
 

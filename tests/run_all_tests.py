@@ -33,6 +33,9 @@
   11. 会议纪要分章要点/问答回顾（tests/test_minutes_outline.py，不加载大模型）
       - 切句分章、记者提问/发言人回答配对、会议议题用分章标题、章号连续、
         短会议退回旧版式
+  12. 长会议分章要点模型改写与原文核对（tests/test_outline_rewriter.py，伪模型）
+      - 整句保留不再 72 字硬切；改写要点必须能定位回原文、数字/时刻须在原文片段中；
+        未通过核对的章节退回抽取版；后台集成落库并刷新文档
 
 内存说明：
     每个测试进程都要自己加载一套模型（FunASR 声纹识别 + 标点 + 句向量，
@@ -219,6 +222,7 @@ def main():
         env['ENABLE_TEXT_MODELS'] = 'true'
 
     plans = [('test_p0_fixes.py', 300), ('test_minutes_outline.py', 300),
+    ('test_outline_rewriter.py', 300),
     ('test_database_backend.py', 300),
     ('test_task_queue.py', 300), ('test_minutes_quality.py', 300), ('test_data_retention.py', 300),
     ('test_periodic_report.py', 300), ('test_topic_drift.py', 300),

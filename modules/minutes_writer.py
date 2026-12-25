@@ -724,6 +724,16 @@ def build_minutes_document(meeting, transcriptions, compliance=None, body=None):
         except Exception:
             outline = {'usable': False, 'chapters': [], 'qa': []}
     outline_usable = bool(outline.get('usable'))
+    # 后台模型改写并核对过的分章要点（meeting.minutes_outline）优先于抽取版要点；
+    # 没通过的章节在 stored 里没有，套用时自动保留抽取版
+    stored_outline = _as_dict(getattr(meeting, 'minutes_outline', None))
+    outline_rewritten = 0
+    if outline_usable and (outline.get('chapters') or []) and stored_outline.get('chapters'):
+        try:
+            from modules import minutes_outline as _minutes_outline
+            outline, outline_rewritten = _minutes_outline.apply_rewritten_points(outline, stored_outline)
+        except Exception:
+            outline_rewritten = 0
     chapters = outline.get('chapters') or []
     qa_pairs = outline.get('qa') or []
     agenda = []
@@ -911,7 +921,9 @@ def build_minutes_document(meeting, transcriptions, compliance=None, body=None):
     if keywords:
         lines.append(f'关键词：{"、".join(keywords[:12])}')
     lines.append('')
-    tail_note = ('分章要点与问答回顾由转写原句整理，只删口语、不改事实，请对照时间核对；'
+    tail_note = ('分章要点由模型依据转写原文改写并经原文核对，问答回顾由转写原句整理，'
+                 '请对照时间核对；合规检查结果见文末附录。' if (has_outline_content and outline_rewritten) else
+                 '分章要点与问答回顾由转写原句整理，只删口语、不改事实，请对照时间核对；'
                  '合规检查结果见文末附录。' if has_outline_content else
                  '详细讨论要点和合规检查结果见文末附录。')
     lines.append('> 本纪要由会议室智能合规分析系统依据录音自动整理生成，'
@@ -1105,23 +1117,65 @@ def schedule_refinement(meeting_id, delay=0.0):
                 if not segments:
                     return
 
+                from modules import minutes_outline
                 from modules.text_analyzer import distill_minutes, extract_meeting_insights
 
                 keywords = _as_list(getattr(meeting, 'keywords', None))
-                insights = extract_meeting_insights(segments, keywords=keywords)
-                body = distill_minutes(
-                    ''.join(segment.get('text') or '' for segment in segments),
-                    decisions=_as_list(meeting.decisions),
-                    actions=_as_list(meeting.action_items),
-                    keywords=keywords,
-                    use_model=True,
-                    insights=insights,
-                )
-                if not body:
+                topics = [str(t.get('topic') if isinstance(t, dict) else t)
+                          for t in _as_list(getattr(meeting, 'topics', None))]
+                transcript_text = ''.join(segment.get('text') or '' for segment in segments)
+
+                # 每次后台改写都基于刚构建的 outline 重新生成分章改写
+                outline = {'usable': False, 'chapters': [], 'qa': []}
+                try:
+                    outline = minutes_outline.build_outline(segments)
+                except Exception as exc:
+                    print(f'[纪要] 会议 {meeting_id} 构建章节失败: {exc}')
+                outline_usable = bool(outline.get('usable')) and bool(outline.get('chapters'))
+
+                # 短会议/培训会：沿用「按决策+要点+关键词归纳成公文条目」的旧路
+                body = None
+                if not outline_usable or _is_training_meeting(topics, transcript_text):
+                    insights = extract_meeting_insights(segments, keywords=keywords)
+                    body = distill_minutes(
+                        transcript_text,
+                        decisions=_as_list(meeting.decisions),
+                        actions=_as_list(meeting.action_items),
+                        keywords=keywords,
+                        use_model=True,
+                        insights=insights,
+                    )
+                    if body:
+                        meeting.minutes_body = json.dumps(body, ensure_ascii=False)
+
+                # 长会议：分章要点由模型改写原文，逐条经原文核对后套用；未过核对的章节保留抽取版
+                rewritten_done = False
+                if outline_usable:
+                    from modules import outline_rewriter
+
+                    started = time.time()
+                    result = None
+                    try:
+                        result = outline_rewriter.rewrite_chapters(segments, outline, use_model=True)
+                    except Exception as exc:
+                        print(f'[纪要] 会议 {meeting_id} 分章要点模型改写失败（保留抽取版）: {exc}')
+                    if result is not None and result.get('chapters'):
+                        meeting.minutes_outline = json.dumps(
+                            {'version': 1, 'chapters': result['chapters']}, ensure_ascii=False)
+                        rewritten_done = True
+                        print(f'[纪要] 会议 {meeting_id} 分章要点已改写：{result["rewritten"]}/{result["total"]} 章'
+                              f'通过原文核对，退回抽取版 {result["fallback"]} 章，'
+                              f'用时 {time.time() - started:.1f}s')
+                    elif result is not None:
+                        meeting.minutes_outline = None
+                        print(f'[纪要] 会议 {meeting_id} 分章要点改写全部未通过核对（保留抽取版）')
+                    else:
+                        print(f'[纪要] 会议 {meeting_id} 分章要点模型不可用（保留抽取版）')
+
+                if not body and not rewritten_done:
                     print(f'[纪要] 会议 {meeting_id} 后台改写没有结果，保留规则版')
                     return
 
-                meeting.minutes_body = json.dumps(body, ensure_ascii=False)
                 report = ComplianceReport.query.filter_by(meeting_id=meeting_id).first()
                 compliance = None
                 if report:
@@ -1138,7 +1192,8 @@ def schedule_refinement(meeting_id, delay=0.0):
                 stored = write_documents(meeting, segments, compliance=compliance, body=body)
                 meeting.documents_dir = stored['directory']
                 db.session.commit()
-                print(f'[纪要] 会议 {meeting_id} 纪要正文已改写并刷新文档')
+                print(f'[纪要] 会议 {meeting_id} 后台改写已刷新文档'
+                      f'（正文要点改写={bool(body)}，分章要点改写={rewritten_done}）')
         except Exception as exc:
             print(f'[纪要] 会议 {meeting_id} 后台改写失败（保留规则版）: {exc}')
 

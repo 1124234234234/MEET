@@ -1975,3 +1975,39 @@
       test_meeting_documents 74/74、test_minutes_outline 42/42、test_minutes_quality 49/49。
     - 局限：1.5B 改写仍可能有材料外的概括性表述（称“有关负责人”等）；事实门只覆盖数字/单位/机构/
       时间/评价词/口语这类硬错误；抽取式旧错字仍在，摘要仍按带免责声明的辅助结果定位。
+
+11.17 长会议分章要点的模型改写（2026-12-25）
+    - 背景：用户 m05747 反馈「会议要求」抽取不准确，后又 m06602 反馈纪要不像纪要、m06974 反馈
+      摘要不行；按用户 m07411「按你建议来」：把「二、会议内容」的抽取式要点（旧版硬截 72 字）
+      改为按章交 Qwen 改写并做原文核对，同时修硬截半句、串场句问题。
+    - 新增 modules/outline_rewriter.py：
+      · rewrite_chapters(transcriptions, outline, use_model=True) 逐章把该章原文（带时间戳）交
+        Qwen 改写成 2~4 条书面要点，每条 15~80 字并带 10~80 字 evidence 原文摘录；贪心解码，
+        与摘要共用模型锁；模型不可用返回 None。
+      · _parse_points_json：先标准 JSON，失败再用容错路径（去 ``` 围栏、中文引号/全角冒号、尾逗号，
+        对模型偶发漏引号的键名用 _loose_field 正则取 text/evidence）；text 为空的块丢弃。
+      · _accept_points：复用 text_analyzer._verify_summary_evidence 逐条核对（evidence 能在该章
+        原文模糊定位、相似度阈值 0.55；要点里的数字/单位/时刻须在定位片段里；字符二元组重合度
+        不低于 0.15；8~220 字），再过滤：编号、“上升到第二问…”这类串场、问句、口语残留、
+        第一人称开头、重复；新增否定词极性核对 _negation_conflict(text, evidence)：两边“有无
+        否定词”不一致即丢弃该条（_NEGATION 排除 不错/不仅/不断/不少/不久/不管、未来、无论/无疑/
+        无锡、非常、差别 等误命中）。整章无可用的 → 不写该章，文档回落抽取版。
+    - modules/minutes_outline.py：MAX_BULLET_KEEP_CHARS=120（整句不硬切）/ MAX_BULLET_HARD_CHARS=150；
+      _META_POINT 排除串场句；apply_rewritten_points(outline, stored) 按章 start/end（容差 0.05s）
+      匹配改写章，非空 bullets 才替换。
+    - models.py Meeting.minutes_outline TEXT；migrations v8 add_minutes_outline（幂等）；
+      minutes_writer.build_minutes_document 读取并套用，文末注明“分章要点由模型依据转写原文改写
+      并经原文核对”；_run_refinement 对有分章结构（usable）的会议跳过 distill_minutes、改跑
+      outline_rewriter.rewrite_chapters，结果 {'version':1,'chapters':[...]} 写回 DB；
+      短会议仍走旧路。
+    - 实测 116（Qwen2.5-1.5B，CPU，6 章）：第 1 次 0 章通过（模型漏键名引号解析失败，426.9s）；
+      容错后第 2 次 3 章通过（525.9s）；发现「体制与成员」语义反了（原文转写丢了“不”：维护贸易
+      体制从来是权宜之计；模型写成“是权宜之举，而非长期选择”）→ 加极性核对并清掉该章后，116
+      的 minutes_outline 只留 2 章（开放与市场 1 条、外贸与世贸组织 2 条），其余 4 章抽取版；
+      会议纪要.md 3782 字，docx/pdf/txt 已重新导出（15:03 前后）。
+    - 测试：新增 tests/test_outline_rewriter.py 42/42（清单、提示、容错解析（含漏引号真实样例）、
+      极性守卫 7 条（真实冲突例…）、改写/退回、文档套用+尾注、后台落库）；run_all_tests 计划 28 个
+      测试文件。回归：test_minutes_outline 42/42、test_minutes_quality 49/49、test_meeting_documents 74/74。
+    - 局限：1.5B 的 evidence 常是转述（非逐字摘录），定位/重合度核对会拒掉不少可用改写（2/6 章
+      通过）；抽取版与原文的 ASR 错字仍在；改写约 70s/章（CPU）；文档预览不单独轮询 outline 改写
+      状态（轮询只看 summary_pending/extract_pending）。
