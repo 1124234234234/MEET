@@ -1101,6 +1101,7 @@ bge-small-zh-v1.5 句向量余弦相似度；与关键词命中（权重 10 分�
     - 文档：README（长会议分章要点节）、部署说明、技术文档 11.19、本节。
 
 72. **转写引擎切换 SeACo-Paraformer（热词生效）+ 更大模型/LLM 校对对照实测（2026-12-25）**
+    - 【同日调整】按用户决定已回退「默认优先 SeACo」，本条仅作实测记录；最新行为见第 73 条。
     - 需求背景：用户选择「先解决转写」，要求尝试换更大 ASR 模型或加领域热词。
     - 改动：modules/model_registry.py 的 funasr_model_paths() 优先查找 models/funasr 下的
       SeACo 模型目录（find_local_model('seaco')），缺失回退 paraformer-large；原有 paraformer
@@ -1116,3 +1117,21 @@ bge-small-zh-v1.5 句向量余弦相似度；与关键词命中（权重 10 分�
     - 备份：backup/voice-reco_backup_20261225_1701.zip、backup/meeting_analysis_20261225_1701.db、
       tag backup-before-asr-hotwords-20261225。
 
+73. **默认转写回退标准 paraformer-large + 实装常错专有名词词表（2026-12-25）**
+    - 需求背景：用户决定「先不用 SeACo 了，先把常错专有名词写进 config/asr_corrections.json /
+      知识库关键词」（零成本、不影响速度和内存）。知识库关键词会影响合规评分，本次只改词表。
+    - 改动：① modules/model_registry.py：find_local_model 新增 exclude 参数；
+      funasr_model_paths() 只查 paraformer 且 exclude=('seaco',)（SeACo 目录名也含
+      paraformer 且排序在前，不排除会被选中）；SeACo 目录保留但不再默认使用。
+      ② config/asr_corrections.json：corrections 由空改为 16 条带 context 的实测错形纠错
+      （市监管总局→市场监管总局、国际赫司→国际合作司、经贸易司→经贸司、
+      关税思想→关税司司长、海关署→海关总署、入室/入市→入世、世贸土/值/市→世贸组织、
+      教世贸出→加入世贸组织、袁先生们→女士们、先生们、复习今天文发布会→出席今天新闻发布会、
+      李成先生→李成钢先生），人名与不确定专名不录。
+    - 验证：tests/test_asr_engine_selection.py 重写后 11/11；tests/test_asr_postprocess.py 39/39；
+      tests/run_all_tests.py 仍 31 个文件。离线只读模拟会议 116 的 398 段转写：命中 20 处/17 段，
+      全文 11899→11912 字（入市 6、入室 2，其余 11 条各 1 处；李超 1 处未改）。
+    - 说明：已入库的会议 116 全文未重跑，需重启服务后重新分析该场（或下次转写）才生效；
+      词表 to 仍自动并入热词表（53 条），但仅改回 SeACo 时用于识别。
+    - 备份：backup/voice-reco_backup_20261225_1739.zip、backup/meeting_analysis_20261225_1739.db、
+      tag backup-before-seaco-revert-glossary-20261225。

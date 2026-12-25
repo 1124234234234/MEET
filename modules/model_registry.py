@@ -35,7 +35,7 @@ def _snapshot_dir(root):
     return root
 
 
-def find_local_model(*keywords, root=None):
+def find_local_model(*keywords, root=None, exclude=None):
     """
     在 models/（或指定 root）下按关键字模糊查找本地模型目录。
 
@@ -47,10 +47,13 @@ def find_local_model(*keywords, root=None):
         return None
 
     lowered = [k.lower() for k in keywords]
+    excluded = [e.lower() for e in (exclude or ())]
     matches = []
     for name in sorted(os.listdir(root)):
         path = os.path.join(root, name)
         if not os.path.isdir(path):
+            continue
+        if any(e in name.lower() for e in excluded):
             continue
         if all(k in name.lower() for k in lowered):
             matches.append(path)
@@ -70,12 +73,13 @@ def find_local_model(*keywords, root=None):
 
 def funasr_model_paths():
     """返回本地 FunASR 模型路径字典，缺失的键为 None。"""
-    # 识别模型优先用 SeACo-Paraformer（支持热词上下文加权）：标准 paraformer-large
-    # 虽然接受 hotword 参数但模型内部不使用，热词等于没加；SeACo 是同一规模的
-    # paraformer-large + 热词偏置，装了 SeACo 就优先用它，没装回退原模型。
+    # 只使用标准 paraformer-large。SeACo-Paraformer（同规模 + 热词偏置）虽然
+    # 本地可用，但 2026-12-25 实测准确率没有可确认的提升，按用户决定不再作为
+    # 默认；目录名里同样含 "paraformer"，必须显式排除，否则排序先后不可靠。
+    # 常错专有名词改由 config/asr_corrections.json 词表做转写后纠错
+    # （modules/asr_postprocess.py），零模型、零额外内存。
     return {
-        'asr': (find_local_model('seaco', root=FUNASR_DIR)
-                or find_local_model('paraformer', root=FUNASR_DIR)),
+        'asr': find_local_model('paraformer', root=FUNASR_DIR, exclude=('seaco',)),
         'vad': find_local_model('vad', root=FUNASR_DIR),
         'punc': find_local_model('punc', root=FUNASR_DIR),
     }

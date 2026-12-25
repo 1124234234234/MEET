@@ -2175,3 +2175,60 @@
   备份：backup/voice-reco_backup_20261225_1701.zip（git archive HEAD）、
   backup/meeting_analysis_20261225_1701.db、tag backup-before-asr-hotwords-20261225。
 
+  【同日调整】按用户决定（m09266「那先不用seaco了，先把常错专有名词写进 config/asr_corrections.json」），
+  11.21 的「默认优先 SeACo」已回退：下文 11.22 为准；11.21 的对照实测数据仍作为决策依据保留。
+
+
+11.22 默认转写回退标准 paraformer-large + 实装常错专有名词词表（2026-12-25）
+
+  背景：11.21 把默认识别模型切到 SeACo 后，实测（会议 116 的 85 秒片段）热词只修对
+  「国务院新闻办」1 处，准确率没有可确认的提升；用户决定不再默认用 SeACo，改为先做
+  「常错专有名词」词表纠错——这是唯一已知零成本、不影响速度和内存的准确率提升。
+
+  实现：
+    - modules/model_registry.py：
+        find_local_model(*keywords, root=None, exclude=None) 新增可选 exclude 参数，
+        目录名含任一排除词则跳过；
+        funasr_model_paths()['asr'] = find_local_model('paraformer', root=FUNASR_DIR,
+                                                       exclude=('seaco',))
+        只查标准 paraformer-large。必须显式排除：SeACo 目录名
+        （iic--speech_seaco_paraformer_large_...）也包含 'paraformer'，且按目录名排序在
+        标准 paraformer 之前，不排除会被 find_local_model 命中。
+        本地 SeACo 目录保留不动（继续随模型包分发，约 953MB），随时可改回。
+    - config/asr_corrections.json：corrections 从 [] 改为 16 条（version 2），每条带
+      context 限定（只在相应语境生效），来自会议 116 转写原文里实际出现的错形：
+        复习今天文发布会→出席今天新闻发布会 [还有,发布会]
+        袁先生们→女士们、先生们 [下午好,上午好]
+        李成先生→李成钢先生 [世贸]   （官方名单：中新网发布会页）
+        教世贸出→加入世贸组织 [世贸,里程碑,对外]
+        (?<!教)世贸出→世贸组织（regex）[世贸]
+        世贸土/世贸值/世贸市→世贸组织 [世贸]；世贸组只→世贸组织
+        入室→入世 [关税,谈判,世贸]；入市→入世 [世贸,入世,世界贸易组织]（context 可命中标题）
+        市监管总局→市场监管总局 [总局,司长,监管]
+        国际赫司→国际合作司 [监管,总局,司长]
+        经贸易司→经贸司 [发展改革委,发展改革,发改委]
+        关税思想→关税司司长 [财政部,关税]
+        海关署→海关总署（无 context）
+      未录入：人名（伍红梅/萧涵/张晓辉/一红/李超等，无法确认正确写法）与不确定专名，
+      避免误改；「入市」若不限定语境会误改正常词义，故用 context 限定。
+      词表 to（2~12 字、无符号）经 asr_postprocess.hotword_terms() 进入
+      asr_engine.build_hotwords()（实测 53 条）；但标准 paraformer-large 前向不使用
+      hotword，因此只在改回 SeACo 时才生效，目前只是为将来留好。
+    - tests/test_asr_engine_selection.py 重写为 11 项（monkeypatch find_local_model +
+      tempfile 目录）：默认选 paraformer、只查 paraformer 且带 exclude seaco、SeACo 存在
+      也不选、只有 SeACo 时返回 None、exclude 真能跳过含 seaco 的目录、VAD/PUNC 不受影响、
+      真实 models/funasr 目录核对。tests/test_asr_postprocess.py 39/39 不变。
+
+  离线模拟（只读，不改库）：对会议 116 的 398 段转写套用 correct_segments(title=会议标题)：
+    命中 20 处 / 17 段；log 逐条：袁先生们、李成先生、复习今天文发布会、经贸易司、
+    关税思想、海关署、市监管总局、国际赫司、教世贸出、世贸土、世贸市、世贸值 各 1，
+    入室 2、入市 6（共 20）；全文 11899 → 11912 字。示例：
+    「[03:00] 出席今天新闻发布会的还有家发展改革委经贸司司长吴军先生，财政部关税司司长」
+    「[03:22] 国际合作负责人张晓辉先生，市场监管总局国际合作司司长萧涵先生。」
+    「[26:12] 关税减让是我们入世谈判的重要内容…」
+    剩余：李超 1 处（未确认）；找世贸组织的规则、跳进海、世贸之二十五年来等未收录。
+    已入库的 116 场全文未重跑（要生效需重启服务后重新分析该场，或等下次转写）；
+    重启前请先确认要重跑哪些场次（重分析较慢）。
+
+  备份：backup/voice-reco_backup_20261225_1739.zip（源码 zip，117 文件 9,130,423 字节，含真实录音，仅本地）、
+  backup/meeting_analysis_20261225_1739.db（1,134,592 字节）、tag backup-before-seaco-revert-glossary-20261225。

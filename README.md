@@ -17,7 +17,7 @@
 | --- | --- | --- |
 | 1. 音频预处理 | 谱减降噪、80–7000Hz 带通、MMSE 语音增强、响度归一化 | `modules/audio_preprocessor.py` |
 | 2. 语音分段 | FunASR fsmn-VAD 细粒度分段，输出精确语音区间 | `modules/asr_engine.py` |
-| 3. 语音识别 | paraformer-large / SeACo-Paraformer（优先，热词生效）识别 + ct-punc 标点恢复 | `modules/asr_engine.py` |
+| 3. 语音识别 | paraformer-large 识别 + ct-punc 标点恢复；转写后按 `config/asr_corrections.json` 词表纠正常错专有名词 | `modules/asr_engine.py`、`modules/asr_postprocess.py` |
 | 4. 说话人分离 | CAM++ 声纹嵌入 + 余弦距离凝聚聚类，自动估计人数（长音频自适应窗口预算） | `modules/speaker_diarization.py` |
 | 5. 文本分析 | 关键词、主题、摘要、情绪、待办事项、决议结论 | `modules/text_analyzer.py` |
 | 6. 合规比对 | 语义相似度 + 必传要点覆盖 + 风险识别 → 0-100 评分 | `modules/compliance_checker.py` |
@@ -32,7 +32,7 @@
 
 **FunASR 是主引擎（推荐，默认使用）**
 
-- 本地模型位于 `models/funasr/`：paraformer-large 或 SeACo-Paraformer（识别；`models/funasr/` 下放了 SeACo 模型目录时自动优先用 SeACo，热词偏置才真正生效）+ fsmn-vad（分段）+ ct-punc（标点）
+- 本地模型位于 `models/funasr/`：paraformer-large（识别；**默认只用它**。SeACo-Paraformer 目录即使存在也不选，原因见下文「转写引擎」）+ fsmn-vad（分段）+ ct-punc（标点）
 - **CPU 上实时率约 0.09**，比 Whisper medium 快一个数量级
 - **自带标点恢复模型**，不再用正则去猜标点
 - 支持**热词增强**（`hotword`）：热词表 = 配置里的行业词汇（`Config.ASR_HOTWORDS`）
@@ -899,8 +899,12 @@ python tests/make_ground_truth_audio.py        # 重新生成带标注的测试�
 
 - **转写后纠错（`modules/asr_postprocess.py`）**：ASR 输出之后、保存之前，按
   `config/asr_corrections.json` 的词表纠正专有名词/常见错字。每条 `from`→`to`，
-  可选 `context`（段内出现任一词才生效）、`regex`、`enabled`；词表默认为空（不猜词），
-  也可用 `ASR_CORRECTIONS_FILE` 指定别的文件，`ASR_CORRECTIONS_ENABLED=false` 关闭。
+  可选 `context`（段内出现任一词才生效）、`regex`、`enabled`。词表现已内置 16 条
+  **有实测出处的错形→正确写法**（来自会议 116 转写原文，如「市监管总局→市场监管总局」
+  「经贸易司→经贸司」「关税思想→关税司司长」「入室/入市→入世」「世贸土/值/市→世贸组织」
+  「袁先生们→女士们、先生们」等，按 context 限定的只在相应语境生效），仍可继续追加；
+  没把握的人名/专名不录，避免误改，也可用 `ASR_CORRECTIONS_FILE` 指定别的文件，
+  `ASR_CORRECTIONS_ENABLED=false` 关闭。
   `to` 为 2~12 字时自动并入 ASR 热词（`asr_engine.build_hotwords`），从识别端减少错字。
   开启后 `full_text` 由纠正后的分句重新拼接；批量上传、非实时 `analyze_audio`、
   实时转写、`/api/v1/transcribe` 都会经过这一步（实时纠错后的文字进入最终全文）。
@@ -931,10 +935,10 @@ python tests/make_ground_truth_audio.py        # 重新生成带标注的测试�
   test_summary_refinement 9/9、test_voice_pipeline 53/53、test_realtime_http 24/24；
   `tests/run_all_tests.py` 现为 31 个测试文件。
 
-### 转写引擎：优先 SeACo-Paraformer（2026-12-25）
+### 转写引擎：默认回到 paraformer-large + 实装常错专有名词词表（2026-12-25，同日晚些时候调整）
 
-- **背景**：原 paraformer-large 虽接受 `hotword` 参数，但模型内部没有热词偏置，热词表等于没加。SeACo-Paraformer 是同规模的 paraformer-large + 热词上下文偏置（CIF 加权），不额外占内存、不改识别速度。
-- **改法**：`modules/model_registry.py` 的 `funasr_model_paths()` 先找 `seaco`、找不到再回退 `paraformer`；`models/funasr/` 下只有原模型时行为完全不变，不需要改配置。SeACo 与 paraformer 共用同一个 fsmn-vad / ct-punc / CAM++，其余链路不变。
-- **实测**（会议 116 片段，85 秒，CPU）：SeACo 纯识别约 12 秒（加载除外），与 paraformer-large 同一量级；无热词 243 字、带热词 247 字。效果有限：热词把「国务院新闻」补成「国务院新闻办」，但「财政部关税思想」「海关署」「市监管总局」等专有名词错字仍未修好，个别句子还换了错法。结论：这是把热词从“摆设”变成“可用”的低成本修正，不是准确率的大跃升；要再上一个台阶需要更大的 ASR 模型或人工校对。
-- **对照试过但不做默认**：Whisper large-v3-turbo（本地 1.5GB 下载、首次加载 441.6 秒）同一片段 24.7~32.8 秒（比 SeACo 慢 2~3 倍），个别机构名更接近但仍错字多、标点差；Qwen2.5-1.5B 逐句校对 32 秒，句子更通顺但实体仍错、有臆改人名风险。两者都只适合做人工可选的「二次校对」，不接入默认链路。
-- **测试**：`tests/test_asr_engine_selection.py` 7/7（无 SeACo 回退 paraformer、SeACo 存在时优先、VAD/标点不受影响）；`tests/run_all_tests.py` 计划加入该文件（31 个文件）。
+- **改法（回退 SeACo 默认）**：`modules/model_registry.py` 的 `funasr_model_paths()` 只查标准 paraformer-large 并显式排除名字里同样含 `paraformer` 的 SeACo 目录（`find_local_model('paraformer', root=FUNASR_DIR, exclude=('seaco',))`；`find_local_model()` 新增可选 `exclude` 参数）。`models/funasr/` 下 SeACo 目录仍保留、随时可改回，但默认不再选它。原因：实测（会议 116 音频 85 秒片段，CPU）SeACo 无热词 243 字 / 带热词 247 字、约 11.7 秒，与标准 paraformer-large 同一量级，只有「国务院新闻→国务院新闻办」一处被热词修对，「财政部关税思想」「海关署」「市监管总局」等仍错；**准确率没有可确认的提升**，用户决定先不用。
+- **实装词表**：`config/asr_corrections.json` 的 `corrections` 从空表改为 16 条带 `context` 的纠错（见上文「转写后纠错」），对会议 116 的 398 段转写作离线模拟：命中 20 处 / 17 段（「入市→入世」6 处、「入室→入世」2 处、「世贸值/世贸市/世贸土/教世贸出→世贸组织/加入世贸组织」共 4 处，以及「海关署→海关总署」「市监管总局→市场监管总局」「国际赫司→国际合作司」「经贸易司→经贸司」「关税思想→关税司司长」「袁先生们→女士们、先生们」「复习今天文发布会→出席今天新闻发布会」「李成先生→李成钢先生」各 1 处），字表由 11899 → 11912 字；剩余「李超」1 处（未确认，不录）。此模拟只读、不改库；已存量的 116 全文尚未重跑（可在重启服务后重新分析，或人工校对）。官方名单依据：中新网发布会页（李成钢）https://www.chinanews.com.cn/shipin/spfts/20261209/6822.shtml 。
+- **热词说明**：paraformer-large 前向不使用 `hotword` 参数，因此「热词增强」只在不默认使用的 SeACo 下生效；词表 `to` 仍自动并入 `build_hotwords()`（当前 53 条），一旦改回 SeACo 立即受益。
+- **对照试过但不做默认**：Whisper large-v3-turbo（首次加载 441.6 秒）同一片段 24.7~32.8 秒、个别机构名更近但错字多；Qwen2.5-1.5B 逐句校对 32 秒、句子更顺但实体仍错且有臆改人名风险。
+- **测试**：`tests/test_asr_engine_selection.py` 11/11（默认选 paraformer、SeACo 存在也不选、`exclude` 跳过 SeACo 目录、只有 SeACo 时返回 None、VAD/PUNC 不受影响、真实目录核对）；`tests/test_asr_postprocess.py` 39/39；`tests/run_all_tests.py` 仍为 31 个文件。
