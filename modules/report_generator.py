@@ -33,12 +33,17 @@ def generate_compliance_trend_report(meetings_data):
         return None
     
     total_meetings = len(meetings_data)
-    # to_dict 中 total_score 为 0 时也会返回 None，故按 0 累加
-    total_score = sum((m.get('total_score') or 0) for m in meetings_data)
-    avg_score = total_score / total_meetings
+    # 只统计有评分的会议：新闻发布会等场景「不适用」合规评分（total_score=None），
+    # 不能按 0 分拉低平均分，也不能算进「不合格」。
+    scored = [m.get('total_score') for m in meetings_data if m.get('total_score') is not None]
+    total_score = sum(scored)
+    avg_score = (total_score / len(scored)) if scored else None
     
-    score_distribution = {'excellent': 0, 'good': 0, 'pass': 0, 'fail': 0}
+    score_distribution = {'excellent': 0, 'good': 0, 'pass': 0, 'fail': 0, 'inapplicable': 0}
     for m in meetings_data:
+        if m.get('total_score') is None or m.get('score_level') == '不适用':
+            score_distribution['inapplicable'] += 1
+            continue
         level = m.get('score_level', 'fail')
         if level == '优秀':
             score_distribution['excellent'] += 1
@@ -73,7 +78,9 @@ def generate_compliance_trend_report(meetings_data):
         },
         'statistics': {
             'total_meetings': total_meetings,
-            'avg_score': round(avg_score, 2),
+            'scored_meetings': len(scored),
+            'inapplicable_meetings': score_distribution['inapplicable'],
+            'avg_score': round(avg_score, 2) if avg_score is not None else None,
             'avg_duration': round(sum((m.get('duration') or 0) for m in meetings_data) / total_meetings, 0),
             'total_risk_items': risk_count,
             'total_missing_points': missing_points_count,
@@ -82,7 +89,7 @@ def generate_compliance_trend_report(meetings_data):
         'trend_data': [
             {
                 'date': m.get('date', ''),
-                'score': m.get('total_score') or 0,
+                'score': m.get('total_score'),
                 'level': m.get('score_level', '')
             } for m in meetings_data
         ],
@@ -94,14 +101,15 @@ def generate_compliance_trend_report(meetings_data):
 
 def generate_recommendations(avg_score, risk_count, missing_points_count):
     """
-    根据统计数据生成改进建议
+    根据统计数据生成改进建议。avg_score 为 None 表示没有任何一场有评分，不做分数判断。
     """
     recommendations = []
     
-    if avg_score < 60:
-        recommendations.append('整体合规评分偏低，建议加强合规培训')
-    elif avg_score < 80:
-        recommendations.append('合规评分有提升空间，建议优化传达流程')
+    if avg_score is not None:
+        if avg_score < 60:
+            recommendations.append('整体合规评分偏低，建议加强合规培训')
+        elif avg_score < 80:
+            recommendations.append('合规评分有提升空间，建议优化传达流程')
     
     if risk_count > 5:
         recommendations.append('风险内容较多，建议加强风险预警监控')
@@ -276,11 +284,13 @@ def _generate_meeting_summary_html(data):
             .score-good {{ background: #e6f7ff; border: 1px solid #91d5ff; }}
             .score-pass {{ background: #fffbe6; border: 1px solid #ffe58f; }}
             .score-fail {{ background: #fff2f0; border: 1px solid #ffccc7; }}
+            .score-na {{ background: #f5f5f5; border: 1px solid #d9d9d9; }}
             .score-value {{ font-size: 36px; font-weight: bold; }}
             .score-excellent .score-value {{ color: #52c41a; }}
             .score-good .score-value {{ color: #1890ff; }}
             .score-pass .score-value {{ color: #faad14; }}
             .score-fail .score-value {{ color: #ff4d4f; }}
+            .score-na .score-value {{ color: #8c8c8c; font-size: 28px; }}
             .risk-item {{ background: #fff1f0; padding: 8px; margin: 4px 0; border-radius: 4px; }}
             .missing-item {{ background: #fffbe6; padding: 8px; margin: 4px 0; border-radius: 4px; }}
             .suggestion {{ background: #f6ffed; padding: 8px; margin: 4px 0; border-radius: 4px; }}
@@ -338,13 +348,21 @@ def _get_score_html(compliance):
     if not compliance:
         return '<p>未进行合规检查</p>'
     
-    level_map = {'优秀': 'excellent', '良好': 'good', '合格': 'pass', '不合格': 'fail'}
+    level_map = {'优秀': 'excellent', '良好': 'good', '合格': 'pass', '不合格': 'fail',
+                 '不适用': 'na'}
     level = compliance.get('score_level', '不合格')
-    class_name = level_map.get(level, 'fail')
+    score = compliance.get('total_score')
+    if score is None or level == '不适用':
+        level = '不适用'
+        score_text = '不适用'
+        class_name = 'na'
+    else:
+        score_text = str(score)
+        class_name = level_map.get(level, 'fail')
     
     html = f"""
     <div class="score-box score-{class_name}">
-        <div class="score-value">{_escape_html(str(compliance.get('total_score', 0)))}</div>
+        <div class="score-value">{_escape_html(score_text)}</div>
         <div style="color:#666;">{_escape_html(str(level))}</div>
     </div>
     """
@@ -410,7 +428,7 @@ def _generate_compliance_trend_html(data):
         <div class="section">
             <div class="section-title">总体统计</div>
             <div class="stat-card stat-card-blue"><div class="stat-value">{_escape_html(str(stats['total_meetings']))}</div><div class="stat-label">会议总数</div></div>
-            <div class="stat-card stat-card-green"><div class="stat-value">{_escape_html(str(stats['avg_score']))}</div><div class="stat-label">平均评分</div></div>
+            <div class="stat-card stat-card-green"><div class="stat-value">{_escape_html(str(stats['avg_score'] if stats.get('avg_score') is not None else '--'))}</div><div class="stat-label">平均评分（有评分的 {_escape_html(str(stats.get('scored_meetings', stats['total_meetings'])))} 场）</div></div>
             <div class="stat-card stat-card-yellow"><div class="stat-value">{_escape_html(str(stats['avg_duration']))}</div><div class="stat-label">平均时长(分钟)</div></div>
             <div class="stat-card stat-card-red"><div class="stat-value">{_escape_html(str(stats['total_risk_items']))}</div><div class="stat-label">风险内容总数</div></div>
         </div>
@@ -421,6 +439,7 @@ def _generate_compliance_trend_html(data):
             <div>良好 ({_escape_html(str(stats['score_distribution']['good']))}): <div class="distribution-bar dist-good" style="width:{_escape_html(str(stats['score_distribution']['good']/stats['total_meetings']*100))}%"></div></div>
             <div>合格 ({_escape_html(str(stats['score_distribution']['pass']))}): <div class="distribution-bar dist-pass" style="width:{_escape_html(str(stats['score_distribution']['pass']/stats['total_meetings']*100))}%"></div></div>
             <div>不合格 ({_escape_html(str(stats['score_distribution']['fail']))}): <div class="distribution-bar dist-fail" style="width:{_escape_html(str(stats['score_distribution']['fail']/stats['total_meetings']*100))}%"></div></div>
+            <div>不适用（发布会等未评分场景） ({_escape_html(str(stats['score_distribution'].get('inapplicable', 0)))}): <div class="distribution-bar" style="width:{_escape_html(str(stats['score_distribution'].get('inapplicable', 0)/stats['total_meetings']*100))}%"></div></div>
         </div>
         
         <div class="section">

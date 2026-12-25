@@ -19,12 +19,13 @@
   v7 fix_risk_advisory       修正 compliance_risk.advisory：仅“偏离主题”为仅提示
 """
 import json
+import re
 
 from sqlalchemy import inspect, text
 
 from database import db
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 # 与历史 meeting_store.ensure_schema() 完全一致的列（老库兼容）
 _LEGACY_MEETING_COLUMNS = [
@@ -177,6 +178,44 @@ def _m8_add_minutes_outline():
     _add_columns('meeting', [('minutes_outline', 'TEXT')])
 
 
+def _m9_allow_null_compliance_score():
+    """2026-12-25：合规评分允许为空。
+
+    新闻发布会/记者会不套用金融/保险合规知识库，结果记为「不适用」
+    （total_score 为 NULL，score_level='不适用'）。SQLite 不支持直接修改列约束，
+    按官方推荐方式重建表：新建表 → 复制数据 → 删除旧表 → 重命名。
+    重建期间不开启外键强制（本项目连接未开 PRAGMA foreign_keys），
+    compliance_risk.report_id 里保存的 id 在复制后保持不变。
+    """
+    if not _table_exists('compliance_report'):
+        return
+    columns = inspect(db.engine).get_columns('compliance_report')
+    target = next((c for c in columns if c['name'] == 'total_score'), None)
+    if target is None or target.get('nullable', True):
+        return  # 已经是可空（新库建表即为可空），或表结构没有 total_score
+    row = db.session.execute(text(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='compliance_report'"
+    )).fetchone()
+    ddl = (row[0] if row else '') or ''
+    new_ddl = re.sub(r'(?i)(total_score\s+FLOAT)\s+NOT NULL', r'\1', ddl, count=1)
+    if not new_ddl or new_ddl == ddl:
+        print('[数据库迁移] compliance_report.total_score 约束未改动（DDL 无法匹配，跳过）')
+        return
+    new_table = '_compliance_report_v9'
+    new_ddl = re.sub(
+        r'(?im)^\s*CREATE\s+TABLE\s+["`\[]?compliance_report["`\]]?',
+        f'CREATE TABLE {new_table}', new_ddl, count=1)
+    names = ', '.join(f'"{c["name"]}"' for c in columns)
+    db.session.execute(text(f'DROP TABLE IF EXISTS {new_table}'))
+    db.session.execute(text(new_ddl))
+    db.session.execute(text(
+        f'INSERT INTO {new_table} ({names}) SELECT {names} FROM compliance_report'))
+    db.session.execute(text('DROP TABLE compliance_report'))
+    db.session.execute(text(f'ALTER TABLE {new_table} RENAME TO compliance_report'))
+    db.session.commit()
+    print('[数据库迁移] compliance_report.total_score 已允许为空（不适用场景）')
+
+
 MIGRATIONS = [
     (1, 'legacy_meeting_columns', _m1_legacy_meeting_columns),
     (2, 'meeting_org_columns', _m2_meeting_org_columns),
@@ -186,6 +225,7 @@ MIGRATIONS = [
     (6, 'default_settings', _m6_default_settings),
     (7, 'fix_risk_advisory', _m7_fix_risk_advisory),
     (8, 'add_minutes_outline', _m8_add_minutes_outline),
+    (9, 'allow_null_compliance_score', _m9_allow_null_compliance_score),
 ]
 
 

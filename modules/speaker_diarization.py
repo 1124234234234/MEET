@@ -826,7 +826,7 @@ def _split_by_pitch(y, windows, sr):
 
 
 def diarize(audio_path=None, num_speakers=None, regions=None, audio=None, sr=DEFAULT_SR,
-            use_model=True, cancel_event=None):
+            use_model=True, cancel_event=None, title=''):
     """
     执行说话人分离。
 
@@ -896,6 +896,13 @@ def diarize(audio_path=None, num_speakers=None, regions=None, audio=None, sr=DEF
         max_speakers = int(Config.SPEAKER_MAX_SPEAKERS)
     except Exception:
         pass
+    if title:
+        # 发布会/记者会：媒体记者轮番提问，允许更多人（标题决定上限，不传标题时行为不变）
+        try:
+            from modules import scenario
+            max_speakers = scenario.speaker_limit(title)
+        except Exception:
+            pass
     n_speakers, diagnostics = select_speaker_count(
         embeddings, max_speakers=max_speakers, num_speakers=num_speakers
     )
@@ -994,7 +1001,7 @@ def assign_speakers_to_segments(segments, diarization, default_speaker='SPEAKER_
 
 
 def speaker_diarization_simple(audio_path=None, num_speakers=None, timeout=180,
-                              audio=None, sr=DEFAULT_SR, use_model=True):
+                              audio=None, sr=DEFAULT_SR, use_model=True, title=''):
     """
     兼容旧接口的说话人分离入口（内部改用声纹嵌入 + 凝聚聚类）。
 
@@ -1010,7 +1017,7 @@ def speaker_diarization_simple(audio_path=None, num_speakers=None, timeout=180,
         try:
             container.append(diarize(audio_path, num_speakers=num_speakers,
                                      audio=audio, sr=sr, use_model=use_model,
-                                     cancel_event=cancel))
+                                     cancel_event=cancel, title=title))
         except Exception as exc:
             print(f'[说话人分离] 失败: {exc}')
             container.append([])

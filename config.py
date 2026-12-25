@@ -96,6 +96,9 @@ class Config:
 
     # 说话人分离的自动估计人数上限（普通会议不超过 6 人；大型会议可调大）
     SPEAKER_MAX_SPEAKERS = int(os.environ.get('SPEAKER_MAX_SPEAKERS', '6') or 6)
+    # 发布会/记者会场景的说话人上限：媒体记者轮番提问，普通 6 人上限会把多位
+    # 提问者并成同一人（实测 73 分钟发布会：上限 6 → 2 人，上限 12 → 8 人）。
+    SPEAKER_MAX_SPEAKERS_PRESS = int(os.environ.get('SPEAKER_MAX_SPEAKERS_PRESS', '12') or 12)
     # 说话人嵌入来源：auto = 有本地 CAM++ 模型就用它，否则退回 MFCC；mfcc = 强制 MFCC
     SPEAKER_EMBED_MODEL = os.environ.get('SPEAKER_EMBED_MODEL', 'auto').lower()
     # 整场说话人分离的嵌入窗口数上限：长音频超过后自动加大窗口步长（1.5s 窗长不变），
@@ -123,6 +126,14 @@ class Config:
         '医疗险 重疾险 意外险 寿险 保单 保单体检 理赔 免赔额 保额 保费 '
         '保险责任 免责条款 投保人 被保险人 受益人 健康告知 核保 住院报销',
     )
+
+    # 转写后纠错（modules/asr_postprocess.py）：
+    # ASR_CORRECTIONS_ENABLED  总开关，默认开启；关闭后识别结果原样输出
+    # ASR_CORRECTIONS_FILE     术语词表（JSON）；为空时使用 config/asr_corrections.json
+    ASR_CORRECTIONS_ENABLED = os.environ.get(
+        'ASR_CORRECTIONS_ENABLED', 'true').lower() in {'1', 'true', 'yes', 'on'}
+    ASR_CORRECTIONS_FILE = os.environ.get('ASR_CORRECTIONS_FILE') or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), 'config', 'asr_corrections.json')
     
     SQLALCHEMY_DATABASE_URI = os.environ.get('DATABASE_URL') or 'sqlite:///' + os.path.join(DATA_FOLDER, 'meeting_analysis.db')
     SQLALCHEMY_TRACK_MODIFICATIONS = False

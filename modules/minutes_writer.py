@@ -251,10 +251,27 @@ def _decision_sentence(item):
     return text.strip()
 
 
+def _compliance_inapplicable(compliance):
+    """合规结果是否「不适用」（新闻发布会等场景不套用金融/保险知识库，不评分）。"""
+    if not isinstance(compliance, dict):
+        return False
+    return (compliance.get('applicable') is False
+            or compliance.get('score_level') == '不适用'
+            or compliance.get('total_score') is None)
+
+
 def _compliance_lines(compliance):
     """合规检查结果正文（供纪要附录取用；客户沟通纪要默认不放）。"""
     lines = []
     if compliance:
+        if _compliance_inapplicable(compliance):
+            level = compliance.get('score_level') or '不适用'
+            lines.append(f'本次会议未进行合规评分（{level}）。')
+            suggestions = compliance.get('suggestions') or []
+            if suggestions:
+                lines.append('- 说明：')
+                lines.extend(f'  - {str(s)}' for s in suggestions[:5])
+            return lines
         lines.append(f'合规得分 **{float(compliance.get("total_score", 0)):.1f} 分**'
                      f'{("（" + compliance.get("score_level", "") + "）") if compliance.get("score_level") else ""}。')
         components = compliance.get('components') or compliance.get('detailed_scores') or {}
@@ -406,20 +423,27 @@ def build_summary_document(meeting, transcriptions, compliance=None):
 
     lines.append('## 四、合规与风险')
     if compliance:
-        lines.append(f'- 合规评分：{float(compliance.get("total_score", 0)):.1f} 分'
-                     f'{("（" + compliance.get("score_level", "") + "）") if compliance.get("score_level") else ""}')
-        risks = compliance.get('risk_keywords') or []
-        missing = compliance.get('missing_points') or []
         suggestions = compliance.get('suggestions') or []
-        if risks:
-            lines.append(f'- 风险内容：{"、".join(str(r) for r in risks[:10])}')
+        if _compliance_inapplicable(compliance):
+            level = compliance.get('score_level') or '不适用'
+            lines.append(f'- 合规评分：{level}（本次会议不适用当前合规知识库，未评分）')
+            if suggestions:
+                lines.append('- 说明：')
+                lines.extend(f'  - {str(s)}' for s in suggestions[:5])
         else:
-            lines.append('- 风险内容：未发现风险表述')
-        if missing:
-            lines.append(f'- 遗漏要点：{"、".join(str(m) for m in missing[:10])}')
-        if suggestions:
-            lines.append('- 改进建议：')
-            lines.extend(f'  - {str(s)}' for s in suggestions[:5])
+            lines.append(f'- 合规评分：{float(compliance.get("total_score", 0)):.1f} 分'
+                         f'{("（" + compliance.get("score_level", "") + "）") if compliance.get("score_level") else ""}')
+            risks = compliance.get('risk_keywords') or []
+            missing = compliance.get('missing_points') or []
+            if risks:
+                lines.append(f'- 风险内容：{"、".join(str(r) for r in risks[:10])}')
+            else:
+                lines.append('- 风险内容：未发现风险表述')
+            if missing:
+                lines.append(f'- 遗漏要点：{"、".join(str(m) for m in missing[:10])}')
+            if suggestions:
+                lines.append('- 改进建议：')
+                lines.extend(f'  - {str(s)}' for s in suggestions[:5])
     else:
         lines.append('（本次会议未执行合规比对）')
 

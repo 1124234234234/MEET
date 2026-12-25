@@ -584,7 +584,7 @@ python reanalyze_minutes.py --dry-run         # 先看会变多少，不写库
 - 前端：文档预览打开期间每 6 秒查一次 `/api/meetings/<id>` 的 `summary_pending` /
   `extract_pending`，摘要/要点抽取都结束后自动重开预览；页面等待「要点抽取中」的上限放宽到 40 分钟；
 - 新增 `tests/test_outline_rewriter.py`（42 项：伪模型 + 4 条真实极性样例，不加载 Qwen）；
-  全量测试 28 个文件。
+  全量测试 30 个文件。
 - 实测会议 116（73 分钟发布会，6 章，CPU 约 8.8 分钟）：**2 章改写通过**（「开放与市场」1 条、
   「外贸与世贸组织」2 条，如「中国出口经营权管理经历了审批制到备案登记的转变，自动获得经营资质……」），
   其余 4 章退回抽取版。第 1 次真实运行 0 章通过 —— 模型偶尔漏写 JSON 键名引号，后来加了容错解析；
@@ -672,12 +672,14 @@ python reanalyze_minutes.py --dry-run         # 先看会变多少，不写库
 ## 八、测试
 
 ```bash
-python tests/run_all_tests.py                  # 全部测试（28 个文件，约 15 分钟）
+python tests/run_all_tests.py                  # 全部测试（30 个文件，约 15 分钟）
 python tests/run_all_tests.py --with-text-models  # 连大模型摘要一起测（更吃内存）
 python tests/run_all_tests.py --quick          # 只跑语音链路与实时转写
 python tests/test_minutes_quality.py           # 纪要结构/待办/决议/数字校验（不加载模型）
 python tests/test_minutes_outline.py           # 纪要分章要点/问答回顾/会议议题（不加载模型）
 python tests/test_outline_rewriter.py          # 长会议分章要点模型改写与原文核对（伪模型，不加载 Qwen）
+python tests/test_asr_postprocess.py           # 转写后纠错：术语词表/上下文/标题数字锚定/热词合并（不加载模型）
+python tests/test_scenario_compliance.py       # 发布会场景识别/说话人上限/提问记者角色/合规不适用门控（不加载模型）
 python tests/test_data_retention.py            # 会议数据保存周期清理（不加载模型）
 python tests/test_database_backend.py          # 数据库后端：迁移/组织/说话人/要点/风险/账号/审计（不加载模型）
 python tests/test_p0_fixes.py                  # P0 修复：风险仅提示标记与回填、测试会议清理、历史分页与筛选（不加载模型）
@@ -862,7 +864,7 @@ python tests/make_ground_truth_audio.py        # 重新生成带标注的测试�
 - **数据保留与报表存档**：生成日报 / 周报 / 月报时会把统计与 HTML 存入 `periodic_report`，
   可在 `/api/reports/periodic/saved` 查看与重新下载。
 - 新测试 `tests/test_database_backend.py`（97 项）覆盖迁移 / 部门 / 会议室 / 说话人 /
-  要点 / 风险 / 设置 / 账号与鉴权 / 任务流水 / 审计 / 级联清理；全量测试共 28 个文件。
+  要点 / 风险 / 设置 / 账号与鉴权 / 任务流水 / 审计 / 级联清理；全量测试共 30 个文件。
 
 ### P0 修复：风险标记口径、测试数据清理、历史列表分页筛选（2026-12-24）
 
@@ -880,3 +882,34 @@ python tests/make_ground_truth_audio.py        # 重新生成带标注的测试�
   显示「第 x / y 页 · 共 N 场」）并接入后端已有筛选：关键词、状态、部门、会议室、开始/结束日期、
   最低/最高分；查询/重置/上一页/下一页按钮与错误提示。`loadMeetingList()` 把全部条件拼进
   `GET /api/meetings` 查询参数，部门/会议室下拉选项来自 `/api/departments`、`/api/rooms`。
+
+### 转写后纠错、发布会说话人、场景化合规模板（2026-12-25）
+
+- **转写后纠错（`modules/asr_postprocess.py`）**：ASR 输出之后、保存之前，按
+  `config/asr_corrections.json` 的词表纠正专有名词/常见错字。每条 `from`→`to`，
+  可选 `context`（段内出现任一词才生效）、`regex`、`enabled`；词表默认为空（不猜词），
+  也可用 `ASR_CORRECTIONS_FILE` 指定别的文件，`ASR_CORRECTIONS_ENABLED=false` 关闭。
+  `to` 为 2~12 字时自动并入 ASR 热词（`asr_engine.build_hotwords`），从识别端减少错字。
+  开启后 `full_text` 由纠正后的分句重新拼接；批量上传、非实时 `analyze_audio`、
+  实时转写、`/api/v1/transcribe` 都会经过这一步（实时纠错后的文字进入最终全文）。
+  **标题数字锚定**：标题含「XX25周年 / 五周年」时，正文里同前文的周年数字若与标题不一致
+  （如标题 25 周年、正文“五周年”），统一改成标题写法（如「25周年」）。
+- **发布会场景说话人**：`modules/scenario.py` 按标题/正文线索识别
+  `press`（新闻发布会/记者会）、`finance`（金融保险销售）、`general`。发布会使用
+  `SPEAKER_MAX_SPEAKERS_PRESS`（默认 12）而非普通会议的 6 人上限；含「产品发布会」等
+  企业发布会不会被当成记者会。`modules/speaker_roles.py` 再按问答结构把提问窗口里的
+  分句标成「提问记者1/提问记者2…」，回答保持声纹的 SPEAKER_NN 编号。
+- **场景化合规评分**：识别为 `press` 的会议不套用金融/保险知识库，评分返回
+  `applicable=false`、`total_score=null`、`score_level=不适用`、`components={}`，并给出
+  原因建议；企业产品发布会（`finance`）照常评分。`compliance_report.total_score` 由迁移 v9
+  改为可空；纪要附录写「本次会议未进行合规评分（不适用）」，趋势报表平均分只统计有评分会议、
+  分布里单列「不适用」，前端灰色徽章显示「不适用」，`GET /api/meetings/test-analyze`
+  多返回 `applicable`、`scenario`、`scenario_label`。
+- 测试：`tests/test_asr_postprocess.py`（39 项：数字/词表/上下文/正则/非法正则容错/标题锚定/
+  开关/热词合并）、`tests/test_scenario_compliance.py`（44 项：场景/上限/提问记者角色/
+  不适用门控/纪要/报表/模型层）；回归 test_meeting_documents 74/74、
+  test_database_backend 97/97、test_minutes_extraction 98/98、test_summary_evidence 38/38、
+  test_abstractive_summary 29/29、test_outline_rewriter 42/42、test_minutes_outline 42/42、
+  test_long_audio_stability 34/34、test_topic_drift 7/7、test_data_retention 10/10、
+  test_summary_refinement 9/9、test_voice_pipeline 53/53、test_realtime_http 24/24；
+  `tests/run_all_tests.py` 现为 30 个测试文件。

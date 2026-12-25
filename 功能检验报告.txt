@@ -1041,3 +1041,31 @@ bge-small-zh-v1.5 句向量余弦相似度；与关键词命中（权重 10 分�
       run_all_tests 计划 28 个测试文件。文档：README、技术文档 11.17、部署说明。
     - 局限：1.5B 的 evidence 常为转述，核对拒掉不少可用改写；ASR 错字仍在；文档预览轮询只看
       summary_pending/extract_pending，不含 outline 改写状态。
+
+70. **转写后纠错、发布会说话人/提问记者、场景化合规模板（2026-12-25）**：
+    - 需求：用户 m08024「完善这三项」——① ASR 专有名词/数字纠错；② 发布会说话人上限并区分
+      提问记者；③ 合规评分按场景不套用（新闻发布会不适用金融/保险知识库）。改前备份：
+      backup\voice-reco_backup_20261225_1518.zip、meeting_analysis_20261225_1518.db、
+      tag backup-before-asr-fixes-20261225。
+    - ① 新增 modules/asr_postprocess.py：correct_text/correct_segments 按
+      config/asr_corrections.json 词表（from→to，可选 context/正则/enabled，默认空表）纠错，
+      to 2~12 字自动并入热词；标题数字锚定（标题 25 周年/五周年 → 正文周年数统一为标题写法）；
+      配置 ASR_CORRECTIONS_ENABLED / ASR_CORRECTIONS_FILE；接入上传分析、非实时 analyze_audio、
+      实时转写、/api/v1/transcribe；full_text 由纠正后的分句重拼。
+    - ② 新增 modules/scenario.py（press/finance/general）、SPEAKER_MAX_SPEAKERS_PRESS=12
+      （产品发布会不按记者会）、speaker_diarization 传标题、minutes_outline.build_qa 增
+      question_start_time、modules/speaker_roles.py 将提问窗口标为「提问记者N」。实测 116：
+      上限 6→2 人，上限 12→8 人；提问者按问答结构标角色而非依赖声纹。
+    - ③ compliance_checker 发布会返回 applicable=False/total_score=None/score_level=不适用/
+      components={}；模型 total_score 可空（迁移 v9，生产库副本验证 95/148 行不变、FK 完整、
+      可写 NULL）；纪要写「未进行合规评分（不适用）」；报表平均分只统计有评分、分布单列不适用、
+      前端灰色徽章；test-analyze 加 title 并返回 applicable/scenario/scenario_label。
+    - 测试：新增 test_asr_postprocess.py 39/39、test_scenario_compliance.py 44/44；
+      run_all_tests 30 个文件；回归 test_meeting_documents 74/74、test_database_backend 97/97、
+      test_minutes_extraction 98/98、test_summary_evidence 38/38、test_abstractive_summary 29/29、
+      test_outline_rewriter 42/42、test_minutes_outline 42/42、test_long_audio_stability 34/34、
+      test_topic_drift 7/7、test_data_retention 10/10、test_summary_refinement 9/9、
+      test_voice_pipeline 53/53、test_realtime_http 24/24、test_compliance 4/4、
+      test_score_stability 10/10、test_minutes_quality 49/49、test_realtime_streaming 42/42、
+      test_periodic_report 12/12、test_p0_fixes 35/35。
+    - 文档：README、API_DOC、部署说明、技术文档 11.18。

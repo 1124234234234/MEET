@@ -68,7 +68,8 @@ def _template_text(item):
     return ' '.join(part for part in parts if part)
 
 
-def calculate_compliance_score(transcription_text, knowledge_base_items, score_weights=None, transcription_segments=None):
+def calculate_compliance_score(transcription_text, knowledge_base_items, score_weights=None,
+                               transcription_segments=None, meeting_title=''):
     """
     计算合规评分 - 智能匹配相关知识库，避免被不相关内容拉低分数
     
@@ -77,7 +78,12 @@ def calculate_compliance_score(transcription_text, knowledge_base_items, score_w
         knowledge_base_items: 知识库条目列表
         score_weights: 评分权重（可选）
         transcription_segments: 转写段落列表（包含时间戳），用于标记风险内容时间节点
+        meeting_title: 会议标题（可选）。用于会议场景识别：新闻发布会/记者会
+            不套用金融/保险合规知识库，返回 applicable=False、total_score=None
+            （等级「不适用」），不给出「不合格」这类对不上口的知识库结论。
     """
+    from modules import scenario as _scenario
+
     weights = score_weights or {
         'semantic_similarity': 40,
         'point_coverage': 30,
@@ -93,6 +99,12 @@ def calculate_compliance_score(transcription_text, knowledge_base_items, score_w
     }
     
     active_items = [item for item in knowledge_base_items if item.status == 'active']
+    scenario_key = _scenario.detect_scenario(meeting_title or '', transcription_text or '')
+    scenario_fields = {
+        'applicable': True,
+        'scenario': scenario_key,
+        'scenario_label': _scenario.scenario_label(scenario_key),
+    }
     
     if not active_items:
         return {
@@ -105,7 +117,36 @@ def calculate_compliance_score(transcription_text, knowledge_base_items, score_w
             # 与正常返回保持同样的键集合，避免调用方 KeyError
             'point_time_markers': [],
             'matched_keywords': [],
-            'suggestions': ['知识库为空，请先添加合规检查规则']
+            'suggestions': ['知识库为空，请先添加合规检查规则'],
+            **scenario_fields,
+        }
+
+    # 场景门控：发布会/记者会不是金融保险销售场景，拿保险话术知识库去给它打分
+    # 只会得到「不合格、遗漏销售要点」这种荒唐结论。明确返回「不适用」。
+    if scenario_key == 'press':
+        label = scenario_fields['scenario_label']
+        print(f'  [合规] 场景识别为「{label}」，不套用金融/保险合规知识库，本次不评分')
+        return {
+            'total_score': None,
+            'components': {},
+            'covered_points': [],
+            'point_time_markers': [],
+            'missing_points': [],
+            'risk_keywords_found': [],
+            'risk_time_markers': [],
+            'matched_keywords': [],
+            'suggestions': [
+                f'本次会议识别为「{label}」，当前合规知识库面向金融/保险销售场景，'
+                '不适用于本次会议，未进行合规评分（不计入合格/不合格）。'
+                '如该场景需要合规检查，请在知识库中补充对应的检查规则与要点模板。'
+            ],
+            'point_template': None,
+            'point_template_rejected': False,
+            'point_template_relevance': None,
+            'score_level': '不适用',
+            'applicable': False,
+            'scenario': scenario_key,
+            'scenario_label': label,
         }
     
     # 1. 计算每个知识库条目与文本的相关性，找出最相关的
@@ -329,6 +370,7 @@ def calculate_compliance_score(transcription_text, knowledge_base_items, score_w
         'point_template': None if best_point_item is None else best_point_item.title,
         'point_template_rejected': template_rejected,
         'point_template_relevance': None if template_relevance is None else round(template_relevance, 4),
+        **scenario_fields,
     }
 
 
@@ -646,7 +688,9 @@ def simple_similarity(text1, text2):
 
 
 def get_score_level(score):
-    """获取评分等级"""
+    """获取评分等级。score 为 None 表示该场景不适用合规评分，等级为「不适用」。"""
+    if score is None:
+        return '不适用'
     if score >= 90:
         return '优秀'
     elif score >= 75:

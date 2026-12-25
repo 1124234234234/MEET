@@ -66,9 +66,11 @@ def _update_meeting(meeting, analysis, duration):
 
     compliance = analysis.get('compliance_report')
     if compliance:
+        _raw_score = compliance.get('total_score')
+        _score = float(_raw_score) if _raw_score is not None else None
         db.session.add(ComplianceReport(
             meeting_id=meeting.id,
-            total_score=float(compliance.get('total_score', 0) or 0),
+            total_score=_score,
             score_level=compliance.get('score_level', ''),
             detailed_scores=_as_json(compliance.get('components', {})),
             missing_points=_as_json(compliance.get('missing_points', [])),
@@ -78,7 +80,7 @@ def _update_meeting(meeting, analysis, duration):
             matched_keywords=_as_json(compliance.get('matched_keywords', [])),
             suggestions=_as_json(compliance.get('suggestions', [])),
         ))
-        meeting.total_score = float(compliance.get('total_score', 0) or 0)
+        meeting.total_score = _score
         meeting.score_level = compliance.get('score_level', '')
     db.session.commit()
 

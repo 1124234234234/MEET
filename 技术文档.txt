@@ -2011,3 +2011,73 @@
     - 局限：1.5B 的 evidence 常是转述（非逐字摘录），定位/重合度核对会拒掉不少可用改写（2/6 章
       通过）；抽取版与原文的 ASR 错字仍在；改写约 70s/章（CPU）；文档预览不单独轮询 outline 改写
       状态（轮询只看 summary_pending/extract_pending）。
+
+11.18 转写后纠错、发布会说话人与提问记者、场景化合规模板（2026-12-25）
+    - 背景：用户 m08016 问“最大的问题是模型吗”，m08024「完善这三项」：① ASR 专有名词/数字纠错；
+      ② 发布会说话人上限与记者角色；③ 合规评分场景化（发布会不套用金融/保险知识库）。
+      改前备份 backup/voice-reco_backup_20261225_1518.zip + meeting_analysis_20261225_1518.db，
+      tag backup-before-asr-fixes-20261225（HEAD 270f895）。
+    - ① modules/asr_postprocess.py（新）：
+      · correct_text(text, title='', log=None, entries=None) / correct_segments(segments, title='',
+        log=None, entries=None) → 返回 (结果, 日志)，segment 以 copy 形式返回不改入参；
+        日志记录 {'kind': glossary|title|hotword?, 'from','to','count'}，summarize_log 概述。
+      · 术语词表 config/asr_corrections.json：{"version":1,"corrections":[{from,to,context,regex,enabled}]}；
+        from 纯文本替换（regex=true 时按正则），context 可为字符串或数组，段文本出现任一词才生效
+        （标题也参与匹配）；非法正则跳过并记日志；词表缺失/为空不报错。默认词表 corrections=[]（不猜词）；
+        示例在 “_示例” 字段。hotword_terms() 返回 to 为 2~12 字且不含数字/符号的术语，
+        asr_engine.build_hotwords 末尾并入热词。
+      · 标题数字锚定 _apply_title_anchor：标题里找 `([\u4e00-\u9fffA-Za-z]{2,18}?)(\d{1,4})周年`
+        或中文数字（_cn_to_int 解析 十/百/零/〇），在正文里用上文（最长 10 字逐步缩短到 3 字）
+        拼正则 `re.escape(context)+r'\s*([_CN_NUM]{1,8})\s*周年'`，周年数不一致即替换为
+        「上文+标题数字+周年」（同时把中文数字统一成阿拉伯数字）。
+      · 配置 config.py：ASR_CORRECTIONS_ENABLED（默认 true）、ASR_CORRECTIONS_FILE（默认
+        config/asr_corrections.json）、SPEAKER_MAX_SPEAKERS_PRESS（默认 12）。
+      · 接入点：app.py `_process_meeting_async`（raw_segments 组装后纠错并重拼 full_text）；
+        analysis_pipeline.analyze_audio(新参数 meeting_title='')；realtime_api 停止后的整段
+        analyze_audio（meeting_title=getattr(transcriber,'meeting_title','')）；
+        funasr_transcriber._transcribe 分句纠错与 /api/v1/transcribe（title 入参 → meeting_title）。
+    - ② modules/scenario.py（新）：detect_scenario(title='', text='') → 'press'|'finance'|'general'。
+      press 标题线索：新闻发布会/新闻发布/发布会/新闻办/新闻通气会/通气会/记者会/记者招待会/
+      答记者问/记者提问/媒体见面会/发布会实录（但出现 产品发布会/新品发布/上市发布/招商会等
+      NON_PRESS_TITLE_MARKERS 时不算）；正文线索判断。finance 靠保险/金融词。scenario_label()
+      返回「新闻发布会/记者会」「金融保险销售」「通用会议」。speaker_limit(title,text)：press →
+      max(SPEAKER_MAX_SPEAKERS, SPEAKER_MAX_SPEAKERS_PRESS)，否则 SPEAKER_MAX_SPEAKERS。
+      speaker_diarization.diarize / speaker_diarization_simple 新增 title 参数并传给 speaker_limit；
+      app.py、analysis_pipeline、funasr_transcriber._finalize_speakers 均传会议标题。
+      minutes_outline.build_qa 每对新增 question_start_time（= qa_sents[cursor]['start']）。
+      modules/speaker_roles.py（新）：apply_press_qa_roles(segments, title='', text='', outline=None)
+        仅发布会生效；用 build_qa 的 question_start_time（缺失时 ask_time-0.6）到 answer_time 前
+        -0.2s 为提问窗口（起点再 -0.3s），分句中点落在窗口内即改标「提问记者{idx}」；回答分句不动。
+      实测：116 在 SPEAKER_MAX_SPEAKERS=12 下 8 个说话人、51 个发言段（原上限 6 → 2 人），
+        但声纹仍把多数提问并进答者簇，故提问者用问答结构识别。
+    - ③ 场景化合规模板：
+      · compliance_checker.calculate_compliance_score(..., meeting_title='')：先 detect_scenario；
+        press → 返回 applicable=False、total_score=None、score_level='不适用'、components={}、
+        covered_points/point_time_markers/missing_points/risk_keywords_found/risk_time_markers/
+        matched_keywords=[]、point_template=None、suggestions=[不适用原因 + 适用场景说明]；
+        非发布会返回 applicable=True、scenario、scenario_label 字段，评分逻辑不变。
+        get_score_level(None)→'不适用'；funasr_transcriber 实时合规检查对发布会标题直接跳过。
+      · models.ComplianceReport.total_score 允许为空，to_dict 空分数返回 None；
+        migrations SCHEMA_VERSION=9 + _m9_allow_null_compliance_score（重建表去掉 NOT NULL，
+        保留列与 compliance_risk.report_id；已用生产库副本验证行数 95/148 不变、FK 完整、
+        可写入 NULL；生产库在服务重启/app 导入时自动执行）。
+      · 消费端：app.py 分析与 test-analyze 传 meeting_title；meeting_store._compliance_payload
+        带 applicable/scenario/scenario_label/score_level；minutes_writer._compliance_inapplicable
+        → 附录写「本次会议未进行合规评分（不适用）」+ 说明、不显示 0 分或分项；
+        report_generator 趋势报表 avg_score 只统计有评分会议、无评分显示 '--'、
+        score_distribution 增加 inapplicable、statistics 增加 scored_meetings/
+        inapplicable_meetings、recommendations 仅在 avg_score 非空时按分数段给建议、
+        _get_score_html 与前端 getScoreClass/列表/详情对不适用显示灰色「不适用」；
+        reanalyze_meetings、meeting_store 摘要/合规摘要链路对 None 安全。
+    - 测试：新增 tests/test_asr_postprocess.py 39/39、tests/test_scenario_compliance.py 44/44；
+      run_all_tests 计划追加两文件（共 30 个）；回归 test_compliance 4/4、test_score_stability 10/10、
+      test_minutes_quality 49/49、test_realtime_streaming 42/42、test_periodic_report 12/12、
+      test_p0_fixes 35/35、test_meeting_documents 74/74、test_database_backend 97/97、
+      test_minutes_extraction 98/98、test_summary_evidence 38/38、test_abstractive_summary 29/29、
+      test_outline_rewriter 42/42、test_minutes_outline 42/42、test_long_audio_stability 34/34、
+      test_topic_drift 7/7、test_data_retention 10/10、test_summary_refinement 9/9、
+      test_voice_pipeline 53/53、test_realtime_http 24/24。
+    - 局限：纠错只按词表与标题锚定，默认不自动改正文里的专有名词/数字错听（避免误改）；
+      1.5B 模型与 ASR 的听写错字（如“五周年”“财政部关税思想”）仍需人工校对或换更大模型；
+      发布会说话人上限提高后声纹簇增多，记者角色依靠问答结构而非声纹身份；非发布会合规
+      知识库仍按通用场景评分。

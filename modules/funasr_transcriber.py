@@ -447,7 +447,8 @@ class FunASRRealtimeTranscriber:
                 if full_audio.size == 0:
                     return False
                 turns = speaker_diarization.speaker_diarization_simple(
-                    audio=full_audio, sr=self.sr, timeout=60, use_model=True)
+                    audio=full_audio, sr=self.sr, timeout=60, use_model=True,
+                    title=getattr(self, 'meeting_title', '') or '')
                 if turns:
                     self.speaker_segments = turns
                     self._relabel_history_from_turns(turns)
@@ -801,6 +802,13 @@ class FunASRRealtimeTranscriber:
         """对本批分句做实时合规检查，返回告警列表（无知识库时返回空）。"""
         if not self.knowledge_items:
             return None
+        # 发布会/记者会不套用金融/保险合规话术（与会后评分口径一致：不适用）
+        try:
+            from modules import scenario
+            if scenario.detect_scenario(getattr(self, 'meeting_title', '') or '') == 'press':
+                return None
+        except Exception:
+            pass
 
         try:
             from modules.compliance_checker import realtime_compliance_check
@@ -866,6 +874,17 @@ class FunASRRealtimeTranscriber:
                 'end_time': round(offset + item['end'], 2),
                 'confidence': float(item.get('confidence', 1.0) or 1.0),
             })
+        # 转写后纠错（术语词表 + 标题数字回填），实时显示就拿到纠正后的文本
+        try:
+            from modules import asr_postprocess
+
+            _corr_log = []
+            segments = asr_postprocess.correct_segments(
+                segments, title=getattr(self, 'meeting_title', '') or '', log=_corr_log)
+            if _corr_log:
+                print(f'[实时转写] 转写纠错 {asr_postprocess.summarize_log(_corr_log)}')
+        except Exception as exc:
+            print(f'[实时转写] 转写纠错失败（跳过）: {exc}')
         return segments
 
     # ---------- 收尾 ----------
@@ -1148,6 +1167,7 @@ def register_socketio_events(socketio):
                         enable_diarization=True,
                         hotwords=transcriber.hotwords,
                         defer_summary=True,
+                        meeting_title=transcriber.meeting_title or '',
                     )
 
                     if analysis:

@@ -45,6 +45,7 @@ def analyze_audio(
     asr_engine_prefer=None,
     detected_language=None,
     defer_summary=False,
+    meeting_title='',
 ):
     """
     对音频文件执行完整分析。
@@ -149,6 +150,20 @@ def analyze_audio(
             _update(progress_callback, -1, '未识别到有效语音内容')
             return None
 
+        # 转写后纠错：术语词表 + 会议标题里的数字事实回填（如「五周年」→「25周年」）。
+        # 在关键词/摘要/合规之前修正，下游全部拿到纠正后的文本。
+        try:
+            from modules import asr_postprocess
+
+            _corr_log = []
+            segments = asr_postprocess.correct_segments(
+                segments, title=meeting_title, log=_corr_log)
+            if _corr_log:
+                full_text = asr_postprocess.correct_text(full_text, title=meeting_title)
+                print(f'[分析流水线] 转写纠错 {asr_postprocess.summarize_log(_corr_log)}')
+        except Exception as exc:
+            print(f'[分析流水线] 转写纠错失败（跳过）: {exc}')
+
         # ---------- 2. 说话人分离 ----------
         speaker_segments = []
         if enable_diarization and segments:
@@ -161,7 +176,7 @@ def analyze_audio(
                 except Exception:
                     diarization_timeout = 180
                 speaker_segments = speaker_diarization.speaker_diarization_simple(
-                    audio_path, timeout=diarization_timeout)
+                    audio_path, timeout=diarization_timeout, title=meeting_title)
                 if speaker_segments:
                     segments = speaker_diarization.assign_speakers_to_segments(
                         segments, speaker_segments
@@ -173,6 +188,15 @@ def analyze_audio(
                     print('[分析流水线] 说话人分离无结果，按单一说话人处理')
             except Exception as exc:
                 print(f'[分析流水线] 说话人分离失败: {exc}')
+
+        # 发布会问答结构：提问句标为「提问记者N」（对实时停止后的重分析同样生效）
+        try:
+            from modules import speaker_roles
+
+            segments, _role_info = speaker_roles.apply_press_qa_roles(
+                segments, title=meeting_title, text=full_text)
+        except Exception as exc:
+            print(f'[分析流水线] 说话人角色标注失败（跳过）: {exc}')
 
         # ---------- 3. 文本分析 ----------
         # 各环节分别计时：摘要大模型是关键路径（CPU 上要十几到几十秒），
@@ -268,6 +292,7 @@ def analyze_audio(
                 knowledge_items,
                 score_weights=score_weights,
                 transcription_segments=segments,
+                meeting_title=meeting_title or '',
             )
             compliance_result['score_level'] = get_score_level(compliance_result['total_score'])
             print(f'[分析流水线] 合规检查完成，耗时 {time.time()-t0:.1f}s，'

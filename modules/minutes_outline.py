@@ -464,6 +464,8 @@ def build_qa(sentences, start_index):
             pairs.append({
                 'question': q_text,
                 'ask_time': qa_sents[i]['start'],
+                # 问句实际起点（含记者自我介绍/铺垫句），供说话人角色标注使用
+                'question_start_time': qa_sents[cursor]['start'],
                 'answer_time': qa_sents[answer_start]['start'],
                 'answer_start': answer_start,
                 'answers': points,

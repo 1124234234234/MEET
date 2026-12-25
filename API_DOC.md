@@ -8,6 +8,10 @@
 - **数据格式**：JSON（报告类接口返回 HTML）
 - **字符编码**：UTF-8
 - **跨域**：已启用 CORS；可用环境变量 `CORS_ORIGINS`（逗号分隔）限制来源
+- **转写/说话人/合规相关环境变量**（2026-12-25 新增）：
+  `ASR_CORRECTIONS_ENABLED`（默认 `true`，关闭后识别结果不纠错）、`ASR_CORRECTIONS_FILE`
+  （纠错词表 JSON，默认 `config/asr_corrections.json`）、`SPEAKER_MAX_SPEAKERS_PRESS`
+  （发布会说话人上限，默认 `12`；普通会议仍用 `SPEAKER_MAX_SPEAKERS`，默认 `6`）。
 
 统一响应约定：JSON 接口都在响应体里带 `code`、`message`，业务数据放在 `data`。
 `code` 与 HTTP 状态码一致（200 成功 / 400 参数错误 / 404 资源不存在 / 413 文件过大 / 500 服务异常）。
@@ -221,6 +225,13 @@ print(resp.json())
 | `segments` | 与 `transcriptions` 对应的分句时间轴（无说话人字段） |
 | `compliance_report` | 合规比对结果；未开启合规检查或知识库为空时为 `null` |
 | `risk_time_markers` | 风险内容出现的**音视频时间节点**，用于回溯核查 |
+| `compliance_report.applicable` | `false` 表示本次会议场景不适用当前合规知识库（如新闻发布会/记者会），未评分 |
+| `compliance_report.scenario` / `scenario_label` | 场景键（`press`/`finance`/`general`）与中文标签 |
+
+> **不适用场景**：识别为新闻发布会/记者会的会议不套用金融/保险合规知识库，`compliance_report`
+> 中 `applicable=false`、`total_score=null`、`score_level="不适用"`、`components={}`，
+> `suggestions` 说明原因；企业产品发布会（`scenario=finance`）仍照常评分。
+> `ComplianceReport.to_dict()` 的 `total_score` 对空分数返回 `null`。
 | `point_time_markers` | 必传要点被覆盖的时间节点 |
 | `action_items` | 待办事项：结构化条目 `{task, owner, owner_source, deadline, speaker, time, evidence}`；`owner` 优先取显式人名，否则取说话人；`owner_source` 为 `explicit`/`speaker`。历史记录中仍可能是字符串，兼容读取 |
 | `decisions` | 决议结论：结构化条目 `{text, speaker, time, evidence}`；历史记录中仍可能是字符串 |
@@ -747,7 +758,10 @@ Content-Type: application/json
 { "text": "本产品保本保收益，绝对安全。" }
 ```
 
-可选传 `score_weights` 覆盖本次权重。返回与 `compliance_report` 相同的字段。
+可选传 `title`（会议标题，用于场景识别；标题含「新闻发布会/新闻办/记者会」等会判为发布会）与
+`score_weights` 覆盖本次权重。返回与 `compliance_report` 相同的字段，并额外包含
+`applicable`（bool）、`scenario`、`scenario_label`；发布会场景 `total_score=null`、
+`score_level="不适用"`，不套用要点模板。
 
 ### 6.3 文本摘要自测
 

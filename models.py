@@ -134,7 +134,8 @@ class KnowledgeBase(db.Model):
 class ComplianceReport(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     meeting_id = db.Column(db.Integer, db.ForeignKey('meeting.id'), nullable=False)
-    total_score = db.Column(db.Float, nullable=False)
+    # 可空：新闻发布会等场景不适用金融/保险合规知识库，不进行评分（score_level='不适用'）
+    total_score = db.Column(db.Float, nullable=True)
     score_level = db.Column(db.String(20))
     detailed_scores = db.Column(db.Text)
     missing_points = db.Column(db.Text)
@@ -150,7 +151,7 @@ class ComplianceReport(db.Model):
         return {
             'id': self.id,
             'meeting_id': self.meeting_id,
-            'total_score': float(self.total_score) if self.total_score is not None else 0,
+            'total_score': float(self.total_score) if self.total_score is not None else None,
             'score_level': self.score_level,
             'detailed_scores': json.loads(self.detailed_scores) if self.detailed_scores else {},
             'missing_points': json.loads(self.missing_points) if self.missing_points else [],

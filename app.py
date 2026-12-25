@@ -373,6 +373,8 @@ def _process_meeting_async(meeting_id, audio_path, enable_diarization, enable_co
         with app.app_context():
             knowledge_items = KnowledgeBase.query.filter_by(status='active').all()
             hotwords = asr_engine.build_hotwords(knowledge_items)
+            _meeting_for_title = db.session.get(Meeting, meeting_id)
+            meeting_title = (_meeting_for_title.title if _meeting_for_title else '') or ''
         print(f'Meeting {meeting_id}: 热词 {len(hotwords or [])} 条')
 
         # 预处理：按信噪比自适应（干净音频走轻度处理，含噪音频才降噪，见 audio_preprocessor）
@@ -436,7 +438,8 @@ def _process_meeting_async(meeting_id, audio_path, enable_diarization, enable_co
                 # 说话人分离必须用原始音频：预处理（降噪/语音增强）会改变频谱包络，
                 # 而声纹特征恰恰依赖频谱包络，实测在预处理后音频上 2 人会并成 1 人
                 # （混淆率 3.55% -> 38.53%）。预处理只用于提升识别质量。
-                speaker_segments = speaker_diarization.speaker_diarization_simple(audio_path)
+                speaker_segments = speaker_diarization.speaker_diarization_simple(
+                    audio_path, title=meeting_title)
                 print(f'Meeting {meeting_id}: 说话人分离耗时 {_time.time()-t0:.1f}s')
             except Exception as exc:
                 print(f'Meeting {meeting_id}: 说话人分离失败: {exc}')
@@ -455,6 +458,30 @@ def _process_meeting_async(meeting_id, audio_path, enable_diarization, enable_co
             raw_segments = speaker_diarization.assign_speakers_to_segments(
                 raw_segments, speaker_segments
             )
+
+        # 转写后纠错：术语词表 + 用会议标题里的数字事实回填（如「五周年」→「25周年」）。
+        # 只改文本，不动时间/说话人；每处修正写入日志便于追溯。
+        try:
+            from modules import asr_postprocess
+
+            _corr_log = []
+            raw_segments = asr_postprocess.correct_segments(
+                raw_segments, title=meeting_title, log=_corr_log)
+            if _corr_log:
+                full_text = ''.join(seg['text'] for seg in raw_segments)
+                print(f'Meeting {meeting_id}: 转写纠错 {asr_postprocess.summarize_log(_corr_log)}')
+        except Exception as exc:
+            print(f'Meeting {meeting_id}: 转写纠错失败（跳过）: {exc}')
+
+        # 发布会问答结构：提问句标为「提问记者N」（声纹聚类作为答话人/官员的区分；
+        # 记者轮番换人时纯声纹分不出来，按结构角色补足）。
+        try:
+            from modules import speaker_roles
+
+            raw_segments, _role_info = speaker_roles.apply_press_qa_roles(
+                raw_segments, title=meeting_title, text=full_text)
+        except Exception as exc:
+            print(f'Meeting {meeting_id}: 说话人角色标注失败（跳过）: {exc}')
 
         audio_quality = None
         if preprocessing_ok:
@@ -536,6 +563,7 @@ def _process_meeting_async(meeting_id, audio_path, enable_diarization, enable_co
                         knowledge_items,
                         score_weights=resolve_score_weights(),
                         transcription_segments=raw_segments,
+                        meeting_title=meeting.title or '',
                     )
                     compliance_result['score_level'] = get_score_level(
                         compliance_result['total_score']
@@ -1489,7 +1517,8 @@ def test_analyze():
     # 没有时间轴信息，仅校验文本层面（语义相似度/要点覆盖/风险/关键词）
     segments = [{'speaker': 'SPEAKER_00', 'text': text, 'start_time': 0, 'end_time': 0}]
     result = calculate_compliance_score(
-        text, knowledge_items, score_weights=weights, transcription_segments=segments
+        text, knowledge_items, score_weights=weights, transcription_segments=segments,
+        meeting_title=str(data.get('title') or ''),
     )
 
     return jsonify({
@@ -1505,6 +1534,9 @@ def test_analyze():
             'point_time_markers': result.get('point_time_markers', []),
             'matched_keywords': result['matched_keywords'],
             'suggestions': result['suggestions'],
+            'applicable': result.get('applicable', True),
+            'scenario': result.get('scenario', ''),
+            'scenario_label': result.get('scenario_label', ''),
         }
     })
 
@@ -2076,6 +2108,7 @@ def api_transcribe():
         def progress_callback(percent, message):
             print(f'[API转写] {percent}% - {message}')
         
+        title = str(json_body.get('title') or request.form.get('title') or '').strip()[:200]
         result = analyze_audio(
             audio_path,
             language=language,
@@ -2083,6 +2116,7 @@ def api_transcribe():
             score_weights=score_weights,
             progress_callback=progress_callback,
             enable_diarization=enable_diarization,
+            meeting_title=title,
         )
         
         if result:

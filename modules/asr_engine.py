@@ -326,6 +326,14 @@ def build_hotwords(knowledge_items=None, extra=None):
         except Exception:
             continue
 
+    # 4. 转写纠错词表里的「正确写法」也并入热词（让识别阶段就偏向正确写法）
+    try:
+        from modules import asr_postprocess
+
+        add(asr_postprocess.hotword_terms())
+    except Exception:
+        pass
+
     add(extra)
     return words or None
 

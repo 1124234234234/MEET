@@ -276,6 +276,7 @@ def stop_session(session_id, *, app, socketio=None, on_done=None):
                     # 摘要先用抽取式（秒级）出结果，大模型版后台优化：
                     # 否则用户要对着进度条等 1~2 分钟
                     defer_summary=True,
+                    meeting_title=getattr(transcriber, 'meeting_title', '') or '',
                 )
 
             if analysis:

@@ -149,9 +149,11 @@ def save_meeting(
         db.session.commit()
 
         if compliance:
+            _raw_score = compliance.get('total_score')
+            _score = float(_raw_score) if _raw_score is not None else None
             report = ComplianceReport(
                 meeting_id=meeting.id,
-                total_score=float(compliance.get('total_score', 0) or 0),
+                total_score=_score,
                 score_level=compliance.get('score_level', ''),
                 detailed_scores=_as_json(compliance.get('components', {})),
                 missing_points=_as_json(compliance.get('missing_points', [])),
@@ -162,7 +164,7 @@ def save_meeting(
                 suggestions=_as_json(compliance.get('suggestions', [])),
             )
             db.session.add(report)
-            meeting.total_score = float(compliance.get('total_score', 0) or 0)
+            meeting.total_score = _score
             meeting.score_level = compliance.get('score_level', '')
             db.session.commit()
 
@@ -213,8 +215,8 @@ def _compliance_payload(compliance):
     """把分析结果里的合规字典转成文档需要的形状（键名统一）。"""
     if not compliance:
         return None
-    return {
-        'total_score': compliance.get('total_score', 0),
+    payload = {
+        'total_score': compliance.get('total_score'),
         'score_level': compliance.get('score_level', ''),
         'components': compliance.get('components') or compliance.get('detailed_scores') or {},
         'missing_points': compliance.get('missing_points') or [],
@@ -222,6 +224,10 @@ def _compliance_payload(compliance):
         'risk_time_markers': compliance.get('risk_time_markers') or [],
         'suggestions': compliance.get('suggestions') or [],
     }
+    for key in ('applicable', 'scenario', 'scenario_label'):
+        if compliance.get(key) is not None:
+            payload[key] = compliance.get(key)
+    return payload
 
 
 def delete_meeting_files(meeting):
