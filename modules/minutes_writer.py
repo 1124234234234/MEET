@@ -715,6 +715,26 @@ def build_minutes_document(meeting, transcriptions, compliance=None, body=None):
                          title=title)
     generic_title = title.strip() in _GENERIC_TITLES
 
+    # ---- 章节/问答结构（纪要正文的骨架）：长会议用「分章要点 + 问答回顾」替代零散附录 ----
+    outline = {'usable': False, 'chapters': [], 'qa': []}
+    if transcriptions:
+        try:
+            from modules import minutes_outline
+            outline = minutes_outline.build_outline(transcriptions)
+        except Exception:
+            outline = {'usable': False, 'chapters': [], 'qa': []}
+    outline_usable = bool(outline.get('usable'))
+    chapters = outline.get('chapters') or []
+    qa_pairs = outline.get('qa') or []
+    agenda = []
+    if outline_usable and chapters:
+        try:
+            agenda = minutes_outline.build_agenda(outline, topics, keywords)
+        except Exception:
+            agenda = []
+    if not agenda:
+        agenda = topics[:5]
+
     if kind == 'communication':
         # 短通话 / 客户沟通：用“摘要”作为正文，不把逐句转写当作纪要。
         lines = ['# 客户沟通纪要' if generic_title else f'# {title} · 客户沟通纪要', '']
@@ -784,7 +804,7 @@ def build_minutes_document(meeting, transcriptions, compliance=None, body=None):
     else:
         lines.append('| 参会人员 | — |')
     lines.append(f'| 记 录 人 | {getattr(meeting, "recorder", None) or _RECORDER_FALLBACK} |')
-    lines.append(f'| 会议议题 | {"、".join(topics[:5]) if topics else "—"} |')
+    lines.append(f'| 会议议题 | {"、".join(agenda) if agenda else "—"} |')
     lines.append('')
 
     # ---- 一、会议摘要 ----
@@ -796,20 +816,53 @@ def build_minutes_document(meeting, transcriptions, compliance=None, body=None):
     lines.append(summary_text)
     lines.append('')
 
-    # ---- 正文只放有内容的章节：培训会先给结构化的“培训要求”，不硬造待办 ----
+    # ---- 正文只放有内容的章节；章号按实际出现的章节连续编号 ----
+    section_no = 2
+
+    def _next_section(name):
+        nonlocal section_no
+        heading = f'## {_CN_NUMBERS[section_no - 1]}、{name}'
+        section_no += 1
+        return heading
+
+    # 会议内容：按主题/时间分章，每章 2~4 条由转写原句提炼的要点
+    chapter_blocks = []
+    if outline_usable and chapters:
+        for ch_index, chapter in enumerate(chapters, 1):
+            bullets = chapter.get('bullets') or []
+            if not bullets:
+                continue
+            chapter_title = (chapter.get('title') or '').strip() or '会议内容'
+            block = [f'### （{_CN_NUMBERS[ch_index - 1]}）{chapter_title}'
+                     f'（{format_clock(chapter.get("start"))}–{format_clock(chapter.get("end"))}）', '']
+            for point in bullets:
+                text = (point.get('text') or '').strip()
+                if not text:
+                    continue
+                if not text.endswith(('。', '！', '？', '…', '；')):
+                    text += '。'
+                stamp = point.get('time_text') or format_clock(point.get('time'))
+                block.append(f'- {text}（{stamp}）')
+            block.append('')
+            chapter_blocks.append(block)
+    has_outline_content = bool(chapter_blocks or qa_pairs)
+    if chapter_blocks:
+        lines.append(_next_section('会议内容'))
+        for block in chapter_blocks:
+            lines.extend(block)
+
+    # 培训会先给结构化的“培训要求”，不硬造待办
     training_requirements = []
     if not decisions and not actions and _is_training_meeting(topics, transcript_text):
         training_requirements = _training_requirements(body)
-    section_no = 2
     if training_requirements:
-        lines.append(f'## {_CN_NUMBERS[section_no - 1]}、培训要求')
+        lines.append(_next_section('培训要求'))
         for index, text in enumerate(training_requirements, 1):
             lines.append(f'{index}. {text}。')
         lines.append('')
-        section_no += 1
 
     if decisions:
-        lines.append(f'## {_CN_NUMBERS[section_no - 1]}、会议决定')
+        lines.append(_next_section('会议决定'))
         for index, item in enumerate(decisions, 1):
             text = _decision_sentence(item)
             if text:
@@ -818,17 +871,37 @@ def build_minutes_document(meeting, transcriptions, compliance=None, body=None):
                 if suffix:
                     lines.append(f'   - 依据：{suffix}')
         lines.append('')
-        section_no += 1
 
     table = _action_table(actions, speaker_map) if actions else None
     if table and len(table) > 1:
-        lines.append(f'## {_CN_NUMBERS[section_no - 1]}、会议要求')
+        lines.append(_next_section('会议要求'))
         for index, row in enumerate(table):
             lines.append('| ' + ' | '.join(row) + ' |')
             if index == 0:
                 lines.append('| --- | --- | --- | --- |')
         lines.append('')
-        section_no += 1
+
+    # 发布会/答记者问：问（时间）→ 答要点（时间）
+    if qa_pairs:
+        lines.append(_next_section('问答回顾'))
+        for index, pair in enumerate(qa_pairs, 1):
+            question = (pair.get('question') or '').strip()
+            if not question:
+                continue
+            lines.append(f'### 问题 {index}（{format_clock(pair.get("ask_time"))}）')
+            lines.append('')
+            lines.append(f'**问：** {question}')
+            lines.append('')
+            lines.append('**答：**')
+            for point in pair.get('answers') or []:
+                text = (point.get('text') or '').strip()
+                if not text:
+                    continue
+                if not text.endswith(('。', '！', '？', '…', '；')):
+                    text += '。'
+                stamp = point.get('time_text') or format_clock(point.get('time'))
+                lines.append(f'- {text}（{stamp}）')
+            lines.append('')
 
     # ---- 落款 ----
     lines.append('---')
@@ -838,44 +911,48 @@ def build_minutes_document(meeting, transcriptions, compliance=None, body=None):
     if keywords:
         lines.append(f'关键词：{"、".join(keywords[:12])}')
     lines.append('')
+    tail_note = ('分章要点与问答回顾由转写原句整理，只删口语、不改事实，请对照时间核对；'
+                 '合规检查结果见文末附录。' if has_outline_content else
+                 '详细讨论要点和合规检查结果见文末附录。')
     lines.append('> 本纪要由会议室智能合规分析系统依据录音自动整理生成，'
                  '议定事项与人员姓名请以会议实际表决结果为准；逐字发言见同目录《会议记录全文》，'
-                 '详细讨论要点和合规检查结果见文末附录。')
+                 + tail_note)
 
-    # ---- 附录：讨论要点（逐句整理，不进入正文）----
-    lines.append('')
-    lines.append('## 附：讨论要点（系统整理，供核对）')
-    empty_note = ('本次会议未识别到有效语音内容。' if not transcriptions
-                  else '本次会议没有可用的转写内容。')
-    if body:
-        bullets = []
-        for item in body:
-            text = str(item).strip()
-            # 缓存里可能是旧版带编号/引导语的条目，这里剥掉，避免「1. 1. 会议听取了，…」
-            text = re.sub(r'^\d+[.、)]\s*', '', text)
-            for lead in ('会议听取了', '会议认为', '会议指出', '会议强调',
-                         '会议明确', '会议讨论了'):
-                if text.startswith(lead):
-                    text = text[len(lead):].lstrip('，,：: ')
-                    break
-            text = text.strip().strip('。；; ')
-            if not text:
-                continue
-            if not text.endswith(('！', '？', '…')):
-                text += '。'
-            bullets.append(f'{len(bullets) + 1}. {text}')
-        if bullets:
-            lines.extend(bullets)
+    # ---- 附录：讨论要点。长会议已把要点放进正文“会议内容/问答回顾”，这里只给短会议兜底 ----
+    if not has_outline_content:
+        lines.append('')
+        lines.append('## 附：讨论要点（系统整理，供核对）')
+        empty_note = ('本次会议未识别到有效语音内容。' if not transcriptions
+                      else '本次会议没有可用的转写内容。')
+        if body:
+            bullets = []
+            for item in body:
+                text = str(item).strip()
+                # 缓存里可能是旧版带编号/引导语的条目，这里剥掉，避免「1. 1. 会议听取了，…」
+                text = re.sub(r'^\d+[.、)]\s*', '', text)
+                for lead in ('会议听取了', '会议认为', '会议指出', '会议强调',
+                             '会议明确', '会议讨论了'):
+                    if text.startswith(lead):
+                        text = text[len(lead):].lstrip('，,：: ')
+                        break
+                text = text.strip().strip('。；; ')
+                if not text:
+                    continue
+                if not text.endswith(('！', '？', '…')):
+                    text += '。'
+                bullets.append(f'{len(bullets) + 1}. {text}')
+            if bullets:
+                lines.extend(bullets)
+            else:
+                lines.append(empty_note)
         else:
-            lines.append(empty_note)
-    else:
-        points = _discussion_points(transcriptions)
-        if points:
-            for index, item in enumerate(points, 1):
-                lines.append(f'{index}. {item["text"]}')
-        else:
-            lines.append(empty_note)
-    lines.append('')
+            points = _discussion_points(transcriptions)
+            if points:
+                for index, item in enumerate(points, 1):
+                    lines.append(f'{index}. {item["text"]}')
+            else:
+                lines.append(empty_note)
+        lines.append('')
 
     # ---- 附录：合规检查结果 ----
     lines.append('## 附：合规检查结果（系统自动分析）')

@@ -984,3 +984,13 @@ bge-small-zh-v1.5 句向量余弦相似度；与关键词命中（权重 10 分�
       重新导出 txt/docx/pdf：`会议纪要.md` 4294B、`.docx` 38423B、`.txt` 4389B、
       `.pdf` 192101B；读取 docx 的 word/document.xml 与 txt 确认含“会议纪要/会议时间”、
       不含“客户沟通纪要/会议要求”。接口复验与服务重启见部署记录。
+
+67. **会议纪要版式重做：分章要点 + 问答回顾（2026-12-25）**：
+    - 背景：用户反馈 116 场国新办发布会纪要“不像纪要”。
+    - 新增 `modules/minutes_outline.py`；`modules/minutes_writer.py` 接入（`build_minutes_document`
+      增加“二、会议内容”“N、问答回顾”，章号动态连续；短会议退回旧版）；细节见技术文档 11.15。
+    - 测试：新增 `tests/test_minutes_outline.py` 42/42；`test_minutes_quality` 49/49、
+      `test_meeting_documents` 74/74、`test_minutes_extraction` 98/98；`run_all_tests` 计划 26 个文件。
+    - 116 场重写导出（md 9452B/docx 41083B/txt 9434B/pdf 285057B），含“二、会议内容”
+      “三、问答回顾”，不含“附：讨论要点”；会议议题改为分章标题+答记者问。
+    - 文档：README 新增“会议纪要版式重做”节、测试 26 文件；API_DOC 3.9/部署说明/技术文档 11.15。
