@@ -154,7 +154,8 @@ def test_driver():
     got = run(lambda material, max_length=300: '1. 主持人开场\n2. 领导致辞\n3. 记者提问')
     record('分点/标题格式 → None', got is None)
     got = run(lambda material, max_length=300: GOOD.replace('国务院新闻办公室举行', '中国政府新闻办公室举行'))
-    record('编造机构 → None', got is None)
+    expected = '会上，有关负责人介绍了中国货物贸易规模扩大、关税总水平从15.3%降至7.3%以及知识产权保护等情况，并回答记者提问。有关负责人表示，中国将坚持多边主义，维护以世贸组织为核心的多边贸易体制。'
+    record('编造机构 → 逐句兜底剔除该句后通过', got == expected, (got or '')[:60])
     got = run(lambda material, max_length=300: '')
     record('空输出 → None', got is None)
 
@@ -204,12 +205,32 @@ def test_generate_order():
         ta._mt5_summarize = orig_mt5
 
 
+def test_salvage_and_regex():
+    print('\n[6] 事实门正则与逐句兜底')
+    orgs = ta._ABSTRACTIVE_ORG_RE.findall('中国已与140多个国家和地区签署了双边或多边自由贸易协定')
+    record('“签署”不再被当作机构名', not any('签署' in o for o in orgs), str(orgs))
+    sup = ta._ABSTRACTIVE_SUPERLATIVE_RE.findall('成为全球第二大经济体和最大的货物贸易国')
+    record('排名/统计进事实门', '第二大' in sup and '最大' in sup, str(sup))
+
+    material = _material()
+    fabricated = '目前，中国已与140多个国家和地区签署了自由贸易协定，成为全球第二大经济体和最大的货物贸易国。'
+    cand = GOOD + fabricated
+    salvaged = ta._salvage_abstractive_summary(cand, material, FULL_TEXT, max_length=300)
+    record('逐句兜底：剔除编造分句、保留其余', salvaged == GOOD, (salvaged or '')[-40:])
+
+    bad = ('目前，中国已与140多个国家和地区签署了协定，成为全球第二大经济体和最大的货物贸易国。'
+           '中国政府新闻办公室今日举行发布会。')
+    record('全部编造 → None',
+           ta._salvage_abstractive_summary(bad, material, FULL_TEXT, max_length=300) is None)
+
+
 def main():
     test_build_material()
     test_clean()
     test_gate()
     test_driver()
     test_generate_order()
+    test_salvage_and_regex()
     failed = [name for name, ok, _ in RESULTS if not ok]
     print(f'\n通过 {len(RESULTS) - len(failed)}/{len(RESULTS)}')
     if failed:

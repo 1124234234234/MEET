@@ -2720,10 +2720,11 @@ ABSTRACTIVE_LENGTH_TOLERANCE = 40
 _ABSTRACTIVE_ORG_RE = re.compile(
     r'[\u4e00-\u9fff]{2,10}?'
     r'(?:委员会|办公室|办公厅|管理局|研究院|研究所|联合会|协会|学会|总局|总署|总台'
-    r'|公司|集团|银行|中心|医院|大学|学院|部门|局|部|委|办|署|厅|院)'
+    r'|公司|集团|银行|中心|医院|大学|学院|部门|(?<!签)署|局|部|委|办|厅|院)'
 )
 _ABSTRACTIVE_SUPERLATIVE_RE = re.compile(
-    r'第一|首个|首屈一指|唯一|最大|最小|最多|最少|最高|最低|最强|最佳|最好|最早|最新|最先进'
+    r'第[一二三四五六七八九十百千零0-9]+(?:大|高|强|多|位)'
+    r'|第一|首个|首屈一指|唯一|最大|最小|最多|最少|最高|最低|最强|最佳|最好|最早|最新|最先进'
 )
 _ABSTRACTIVE_VAGUE_TIME = ('今日', '今天', '昨天', '昨日', '近日', '日前', '明天', '明日')
 _ABSTRACTIVE_DATE_RE = re.compile(r'(?:于|在)?\s*(?:\d{4}年)?\d{1,2}月\d{1,2}日')
@@ -2736,7 +2737,8 @@ _ABSTRACTIVE_RULES = (
     '2. 用第三人称书面语重新组织概括，不要整句照抄；删掉口语、重复、称呼客套'
     '（不要出现“我/我们/大家/呃/啊/谢谢”），不要写“某某先生，请他……”这类开场介绍原话。\n'
     '3. 只能使用材料里的事实；数字、年份、机构名按材料原样写；材料里残缺、矛盾或看不清的数字不要写；'
-    '不要使用材料没有的“第一/首个/最大/最”等评价；材料没有给出日期时，不要写任何具体日期（如“2023年1月18日”）。\n'
+    '不要使用材料没有的“第一/首个/最大/最”等评价，不要写“与多少个国家/地区签署”“第几大经济体”“最大的××国”'
+    '等排名或统计数字；材料没有给出日期时，不要写任何具体日期（如“2023年1月18日”）。\n'
     '4. 不要写“今日/今天/近日/日前”等时间词；届次以【会议标题】为准；不要点具体人名，'
     '不确定职务的人用“有关负责人”或“发言人”统称。\n'
     '5. 只输出摘要正文，一段到底，不要分点、不要小标题、不要解释。'
@@ -2864,6 +2866,56 @@ def _verify_abstractive_summary(candidate, material, full_text, max_length=300):
     return True, ''
 
 
+def _salvage_abstractive_summary(candidate, material, full_text, max_length=300):
+    """
+    抽象式摘要整段没过事实门时的兜底：把明显不合事实的「分句」删掉，其余句子重拼后再过门。
+
+    模型常把「已与140多个国家签署……第二大经济体、最大的货物贸易国」这类凭常识编出来的
+    排名/统计塞进摘要，导致整段被拒。这种错通常只集中在个别分句，按句级重新核对并剔除，
+    剩下的句子往往仍然连贯、可用。只有剔除后仍过不了门才返回 None（调用方退回证据式/抽取式）。
+    """
+    if not candidate:
+        return None
+    sentences = [s.strip() for s in re.split(r'(?<=[。！？!?])', candidate) if s.strip()]
+    material_orgs = set(_ABSTRACTIVE_ORG_RE.findall(material))
+    kept = []
+    for sentence in sentences:
+        bad = False
+        for match in _ABSTRACTIVE_SUPERLATIVE_RE.finditer(sentence):
+            if match.group(0) not in material:
+                bad = True
+                break
+        if not bad:
+            for name in set(_ABSTRACTIVE_ORG_RE.findall(sentence)):
+                if name in material:
+                    continue
+                if any(len(org) >= 3 and (name.startswith(org) or org.startswith(name))
+                       for org in material_orgs):
+                    continue
+                bad = True
+                break
+        if not bad:
+            for word in _ABSTRACTIVE_VAGUE_TIME:
+                if word in sentence and word not in material:
+                    bad = True
+                    break
+        if not bad:
+            audit = audit_numeric_consistency(sentence, material)
+            if not audit['ok']:
+                bad = True
+        if not bad:
+            kept.append(sentence)
+    salvaged = ''.join(kept).strip()
+    if len(salvaged) < ABSTRACTIVE_MIN_CHARS:
+        return None
+    ok, reason = _verify_abstractive_summary(salvaged, material, full_text, max_length=max_length)
+    if ok:
+        print(f'[摘要模型] 抽象式摘要整段未过门，剔除不合事实的分句后通过：{len(salvaged)} 字')
+        return salvaged
+    print(f'[摘要模型] 剔除分句后仍未过门（{reason}），改用证据式摘要')
+    return None
+
+
 def _summarize_long_abstractive(text, digest, max_length, segments=None, title='', outline=None):
     """长会议抽象式摘要：改写 → 清理 → 过事实门；不过门返回 None（调用方走证据式）。"""
     try:
@@ -2887,7 +2939,7 @@ def _summarize_long_abstractive(text, digest, max_length, segments=None, title='
     if not ok:
         print(f'[摘要模型] 抽象式摘要未过事实门（{reason}），改用证据式摘要')
         print(f'[摘要模型] 未过门的抽象式摘要原文：{candidate[:120]}')
-        return None
+        return _salvage_abstractive_summary(candidate, material, text, max_length=max_length)
     print(f'[摘要模型] Qwen2.5抽象式摘要通过事实门：{len(candidate)} 字')
     return candidate
 
